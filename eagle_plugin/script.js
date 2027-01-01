@@ -1403,7 +1403,7 @@ function showPreviewPanel() {
         const { item, result } = entry;
         const tags = (result.tags || []).join(', ');
         const aesthetic = typeof result.aesthetic === 'number' && result.aesthetic > 0
-            ? ` · ★${(result.aesthetic / 2).toFixed(1)}` : '';
+            ? ` · ${'★'.repeat(aestheticToStars(result.aesthetic))}` : '';
         const name = (item.name || 'item').replace(/</g, '&lt;');
         return `
             <div class="preview-row" data-idx="${idx}" style="border-bottom:1px solid var(--border-subtle);padding:8px 12px;">
@@ -1731,8 +1731,10 @@ function toggleSettingsPanel() {
         .settings-panel {
             position: fixed;
             top: 60px;
-            right: 20px;
-            width: 300px;
+            right: 10px;
+            width: min(300px, calc(100vw - 20px));
+            max-height: calc(100vh - 80px);
+            overflow-y: auto;
             background: var(--bg-card);
             border: 1px solid var(--border-subtle);
             border-radius: var(--radius-lg);

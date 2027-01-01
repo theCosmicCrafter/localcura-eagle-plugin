@@ -11,7 +11,9 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -85,9 +87,82 @@ TAG_FIELDS = {
     "similar_authors",
 }
 
-# Simple in-memory LRU cache for analysis results
+# Simple in-memory LRU cache for analysis results, backed by a persistent
+# SQLite store so cached analyses survive server restarts.
 _analysis_cache: Dict[str, Dict[str, Any]] = {}
 _CACHE_MAX_SIZE = 500
+_CACHE_DB_PATH = Path(os.getenv("LOCALCURA_CACHE_DB", str(log_dir / "analysis_cache.db")))
+_CACHE_DB_MAX_ROWS = int(os.getenv("LOCALCURA_CACHE_DB_ROWS", "5000"))
+_cache_db_lock = threading.Lock()
+_cache_db_conn: Optional[sqlite3.Connection] = None
+
+
+def _get_cache_db() -> sqlite3.Connection:
+    global _cache_db_conn
+    if _cache_db_conn is None:
+        _CACHE_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _cache_db_conn = sqlite3.connect(str(_CACHE_DB_PATH), check_same_thread=False)
+        _cache_db_conn.execute(
+            "CREATE TABLE IF NOT EXISTS analysis_cache ("
+            "key TEXT PRIMARY KEY, result TEXT NOT NULL, created_at REAL NOT NULL)"
+        )
+        _cache_db_conn.commit()
+    return _cache_db_conn
+
+
+def _db_get(key: str) -> Optional[Dict[str, Any]]:
+    try:
+        with _cache_db_lock:
+            row = _get_cache_db().execute(
+                "SELECT result FROM analysis_cache WHERE key = ?", (key,)
+            ).fetchone()
+        if row:
+            return json.loads(row[0])
+    except Exception as e:
+        logger.warning("Cache DB read failed: %s", e)
+    return None
+
+
+def _db_set(key: str, result: Dict[str, Any]) -> None:
+    try:
+        payload = json.dumps(result, default=str)
+        with _cache_db_lock:
+            conn = _get_cache_db()
+            conn.execute(
+                "INSERT OR REPLACE INTO analysis_cache (key, result, created_at) VALUES (?, ?, ?)",
+                (key, payload, time.time()),
+            )
+            # Evict oldest rows beyond the cap
+            row_count = conn.execute("SELECT COUNT(*) FROM analysis_cache").fetchone()[0]
+            if row_count > _CACHE_DB_MAX_ROWS:
+                excess = row_count - _CACHE_DB_MAX_ROWS + (_CACHE_DB_MAX_ROWS // 5)
+                conn.execute(
+                    "DELETE FROM analysis_cache WHERE key IN ("
+                    "SELECT key FROM analysis_cache ORDER BY created_at ASC LIMIT ?)",
+                    (excess,),
+                )
+            conn.commit()
+    except Exception as e:
+        logger.warning("Cache DB write failed: %s", e)
+
+
+def _db_clear() -> None:
+    try:
+        with _cache_db_lock:
+            conn = _get_cache_db()
+            conn.execute("DELETE FROM analysis_cache")
+            conn.commit()
+    except Exception as e:
+        logger.warning("Cache DB clear failed: %s", e)
+
+
+def _db_count() -> int:
+    try:
+        with _cache_db_lock:
+            return _get_cache_db().execute("SELECT COUNT(*) FROM analysis_cache").fetchone()[0]
+    except Exception:
+        return 0
+
 
 def _cache_key(contents: bytes, options: Optional[Dict[str, Any]] = None) -> str:
     h = hashlib.sha256(contents)
@@ -97,7 +172,14 @@ def _cache_key(contents: bytes, options: Optional[Dict[str, Any]] = None) -> str
 
 def _get_cached(contents: bytes, options: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     key = _cache_key(contents, options)
-    return _analysis_cache.get(key)
+    hit = _analysis_cache.get(key)
+    if hit is not None:
+        return hit
+    # Fall through to the persistent store; promote hits back to memory
+    hit = _db_get(key)
+    if hit is not None:
+        _analysis_cache[key] = hit
+    return hit
 
 def _set_cached(contents: bytes, result: Dict[str, Any], options: Optional[Dict[str, Any]] = None) -> None:
     key = _cache_key(contents, options)
@@ -107,9 +189,11 @@ def _set_cached(contents: bytes, result: Dict[str, Any], options: Optional[Dict[
         for k in keys[:len(keys)//2]:
             del _analysis_cache[k]
     _analysis_cache[key] = result
+    _db_set(key, result)
 
 def clear_cache() -> None:
     _analysis_cache.clear()
+    _db_clear()
     logger.info("Analysis cache cleared.")
 
 def clear_template_cache() -> None:
@@ -150,6 +234,12 @@ def render_prompt_from_template(
         name = rule.get("name", "Rule")
         instruction = rule.get("instruction", "")
         lines.append(f"- {instruction}  (category: {name})")
+        tags_list = rule.get("tagsList") or []
+        if tags_list:
+            lines.append(
+                f"  Preferred {name.lower()} tags (use these exact terms whenever accurate): "
+                + ", ".join(str(t) for t in tags_list)
+            )
 
     if rename_template:
         lines.append("")
@@ -574,8 +664,10 @@ class OllamaClient:
                 user_payload,
             ],
             "options": {
-                "temperature": 0.1,
-                "num_ctx": 4096,  # Increased from Ollama default 2048
+                "temperature": float(os.getenv("OLLAMA_TEMPERATURE", "0.1")),
+                # Multi-frame video analysis sends several images; each consumes
+                # vision tokens, and truncated output breaks JSON parsing.
+                "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "8192")),
             },
         }
 
@@ -643,12 +735,23 @@ class OllamaClient:
     def analyze_image(
         self, image: Image.Image, prompt: str, model: Optional[str] = None
     ) -> Dict[str, Any]:
-        buffered = BytesIO()
-        image.save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+        return self.analyze_images([image], prompt, user_text="Analyze this image.", model=model)
+
+    def analyze_images(
+        self,
+        images: List[Image.Image],
+        prompt: str,
+        user_text: str = "Analyze these images.",
+        model: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        encoded = []
+        for image in images:
+            buffered = BytesIO()
+            image.save(buffered, format="JPEG")
+            encoded.append(base64.b64encode(buffered.getvalue()).decode("utf-8"))
         return self._invoke_chat(
             prompt,
-            {"role": "user", "content": "Analyze this image.", "images": [img_str]},
+            {"role": "user", "content": user_text, "images": encoded},
             model=model,
         )
 
@@ -842,17 +945,32 @@ class LocalCuraApp:
                         "retryable": False,
                     }
                 
-                # Analyze each frame and aggregate results
-                all_analyses = []
-                for i, frame in enumerate(frames):
-                    logger.info("Analyzing video frame %d/%d for %s", i+1, len(frames), filename)
-                    frame = compress_image_if_needed(frame)
-                    analysis = self.client.analyze_image(frame, prompt, model=model_override)
-                    all_analyses.append(analysis)
-                
-                # Merge analyses from all frames
-                merged_analysis = self._merge_video_analyses(all_analyses)
-                result = self._format_result(filename, merged_analysis, media_kind)
+                # Analyze all frames in one multi-image call (Ollama accepts
+                # multiple images per message) — ~5x faster than per-frame calls.
+                frames = [compress_image_if_needed(f) for f in frames]
+                user_text = (
+                    f"These are {len(frames)} frames sampled in chronological order "
+                    "from a single video. Analyze the video as a whole based on all frames."
+                )
+                analysis = self.client.analyze_images(
+                    frames, prompt, user_text=user_text, model=model_override
+                )
+
+                if "error" in analysis:
+                    # Fall back to per-frame analysis for models/endpoints that
+                    # reject multi-image messages.
+                    logger.info(
+                        "Multi-frame analysis failed for %s (%s); falling back to per-frame",
+                        filename, analysis.get("error"),
+                    )
+                    all_analyses = []
+                    for i, frame in enumerate(frames):
+                        logger.info("Analyzing video frame %d/%d for %s", i+1, len(frames), filename)
+                        frame_analysis = self.client.analyze_image(frame, prompt, model=model_override)
+                        all_analyses.append(frame_analysis)
+                    analysis = self._merge_video_analyses(all_analyses)
+
+                result = self._format_result(filename, analysis, media_kind)
                 if "tags" in result and isinstance(result["tags"], list):
                     result["tags"] = sanitize_tags(result["tags"])[:max_tags]
                 _set_cached(contents, result, cache_opts)
@@ -1117,9 +1235,8 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
 
 app_instance = LocalCuraApp()
 
-# Clear ALL caches on startup to ensure fresh results
-clear_cache()
-clear_template_cache()
+# NOTE: the analysis cache intentionally survives restarts (SQLite-backed).
+# Use POST /cache/clear to invalidate it explicitly.
 
 # Create FastAPI app
 app = FastAPI(title="LocalCura qwen3-vl")
@@ -1167,6 +1284,8 @@ def cache_stats():
     return {
         "cached_entries": len(_analysis_cache),
         "max_size": _CACHE_MAX_SIZE,
+        "persistent_entries": _db_count(),
+        "persistent_max_rows": _CACHE_DB_MAX_ROWS,
     }
 
 
@@ -1332,41 +1451,78 @@ async def group_similar_images(files: List[UploadFile] = File(...), threshold: i
             logger.error("Failed to hash %s: %s", file.filename, e)
             hashes.append({"filename": file.filename, "hash": None, "error": str(e)})
     
-    # Group similar images
+    return _build_group_response(hashes, threshold, len(files))
+
+
+def _group_hashes(hashes: List[Dict[str, Any]], threshold: int) -> List[Dict[str, Any]]:
+    """Group hash entries by Hamming distance. Entries with hash=None are skipped."""
     groups = []
     used = set()
-    
+
     for i, h1 in enumerate(hashes):
         if i in used or h1.get("hash") is None:
             continue
-        
+
         group = [i]
         used.add(i)
-        
+
         for j, h2 in enumerate(hashes[i+1:], start=i+1):
             if j in used or h2.get("hash") is None:
                 continue
-            
+
             distance = hamming_distance(h1["hash"], h2["hash"])
             if distance <= threshold:
                 group.append(j)
                 used.add(j)
-        
+
         if len(group) > 1:
             groups.append({
                 "indices": group,
                 "filenames": [hashes[idx]["filename"] for idx in group],
                 "representative": group[0]  # First image as representative
             })
-    
+    return groups
+
+
+def _build_group_response(hashes: List[Dict[str, Any]], threshold: int, total: int) -> Dict[str, Any]:
+    groups = _group_hashes(hashes, threshold)
     return {
         "groups": groups,
         "hashes": hashes,
         "threshold": threshold,
-        "total_processed": len(files),
+        "total_processed": total,
         "similar_groups_found": len(groups),
         "potential_savings": sum(len(g["indices"]) - 1 for g in groups)
     }
+
+
+@app.post("/similarity/group/paths")
+async def group_similar_images_by_paths(payload: Dict[str, Any]):
+    """
+    Group visually similar images by local file paths — no upload overhead.
+
+    Body: {"paths": [...], "threshold": 8}
+    Returns the same shape as /similarity/group, with indices into the paths array.
+    """
+    paths = payload.get("paths", [])
+    threshold = int(payload.get("threshold", 8) or 8)
+
+    hashes = []
+    for p in paths:
+        filename = Path(p).name
+        try:
+            image = Image.open(p).convert("RGB")
+            img_hash = compute_perceptual_hash(image)
+            hashes.append({
+                "filename": filename,
+                "hash": img_hash,
+                "hash_hex": f"{img_hash:016x}"
+            })
+        except Exception as e:
+            logger.error("Failed to hash %s: %s", p, e)
+            hashes.append({"filename": filename, "hash": None, "error": str(e)})
+
+    return _build_group_response(hashes, threshold, len(paths))
 
 
 @app.get("/similarity/hash")
@@ -1387,7 +1543,7 @@ def get_image_hash(file_path: str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--file", type=str, help="Path to image file")
-    parser.add_argument("--port", type=int, default=8000, help="Port to run server on")
+    parser.add_argument("--port", type=int, default=8005, help="Port to run server on")
     parser.add_argument(
         "--start-server", action="store_true", help="Start the API server"
     )
@@ -1398,7 +1554,9 @@ def main():
     if args.start_server:
         import uvicorn
 
-        uvicorn.run(app, host="0.0.0.0", port=args.port)
+        # Bind localhost only: the plugin and server always run on the same
+        # machine, and 0.0.0.0 would expose the API to the LAN.
+        uvicorn.run(app, host="127.0.0.1", port=args.port)
     elif args.file:
         result = app_instance.process_file(Path(args.file))
         print(json.dumps(result, indent=2))

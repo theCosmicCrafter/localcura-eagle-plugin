@@ -5,6 +5,10 @@ if (typeof eagle === 'undefined') {
 }
 
 const API_URL = "http://127.0.0.1:8005";
+// Must match SERVER_VERSION in backend/localcura.py. When an externally
+// started server reports a different version, the user is warned instead of
+// silently running a stale backend after an update.
+const EXPECTED_BACKEND_VERSION = '1.2.0';
 const child_process = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -152,9 +156,42 @@ function clearStoredPid() {
     } catch (e) {}
 }
 
+// Verify the process at a PID is actually our backend before killing it.
+// Windows recycles PIDs aggressively — killing by stored PID alone can hit an
+// unrelated process that reused the number after our server exited.
+function isOurServerProcess(pid) {
+    try {
+        let cmdline = '';
+        if (process.platform === 'win32') {
+            cmdline = child_process.execSync(
+                `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').CommandLine"`,
+                { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }
+            );
+        } else if (process.platform === 'linux') {
+            try {
+                cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+            } catch (e) {
+                cmdline = child_process.execSync(`ps -p ${pid} -o command=`, { encoding: 'utf8', timeout: 5000 });
+            }
+        } else {
+            cmdline = child_process.execSync(`ps -p ${pid} -o command=`, { encoding: 'utf8', timeout: 5000 });
+        }
+        return /localcura/i.test(cmdline || '');
+    } catch (e) {
+        return false;
+    }
+}
+
 function killOrphanPid() {
     const pid = getStoredPid();
     if (!pid || pid === serverProcess?.pid) return;
+    if (!isOurServerProcess(pid)) {
+        // Either already dead, or the PID was recycled by an unrelated
+        // process — never kill in that case.
+        if (getStoredPid()) console.log(`Stored server PID ${pid} is not a localcura backend (dead or recycled) — not killing`);
+        clearStoredPid();
+        return;
+    }
     try {
         if (process.platform === 'win32') {
             child_process.execSync(`taskkill /F /PID ${pid} /T`, { stdio: 'ignore' });
@@ -465,9 +502,26 @@ async function startServer() {
             }
         });
 
-        serverProcess.on('close', (code) => {
+        serverProcess.on('close', async (code) => {
             if (serverState !== 'stopped') {
-                toast(`Server process exited (code ${code})`, 'warn');
+                if (serverState === 'starting') {
+                    // Died during startup — the usual cause is the port already
+                    // being bound. Check whether something healthy answers:
+                    // another localcura instance (stale or externally started)
+                    // or nothing at all (foreign process squatting the port).
+                    let diagnosis = '';
+                    try {
+                        const probe = await apiFetch(`${API_URL}/health`, { signal: AbortSignal.timeout(2000) });
+                        if (probe.ok) {
+                            diagnosis = ' Another server instance is already running on port 8005 — using that one.';
+                        }
+                    } catch (e) {
+                        diagnosis = ' Port 8005 may be in use by another application, or the backend crashed during startup — check the console.';
+                    }
+                    toast(`Server failed to start (code ${code}).${diagnosis}`, 'error', 8000);
+                } else {
+                    toast(`Server process exited (code ${code})`, 'warn');
+                }
             }
             serverProcess = null;
             serverState = 'stopped';
@@ -579,10 +633,13 @@ async function checkBackend() {
 
         if (res.ok) {
             healthFailureCount = 0;
+            let identity = null;
+            try { identity = await res.clone().json(); } catch (e) {}
             if (!backendOnline) {
                 setStatus(true);
                 log("Backend connected", "success", { toast: false });
             }
+            checkServerIdentity(identity);
         } else if (backendOnline) {
             healthFailureCount += 1;
             if (healthFailureCount >= 3) {
@@ -598,6 +655,24 @@ async function checkBackend() {
                 log("Backend disconnected", "error", { toast: false });
             }
         }
+    }
+}
+
+// Track which stale servers we already warned about so the 2s health poll
+// doesn't spam toasts.
+const warnedServerInstances = new Set();
+
+function checkServerIdentity(identity) {
+    if (!identity || typeof identity !== 'object') return;
+    // A server we spawned ourselves in this session is by definition running
+    // the current code — only externally-adopted servers can be stale.
+    if (serverProcess) return;
+    const version = identity.server_version;
+    const instance = identity.instance_id || 'unknown';
+    if (version && version !== EXPECTED_BACKEND_VERSION && !warnedServerInstances.has(instance)) {
+        warnedServerInstances.add(instance);
+        toast(`Running backend is v${version} but this plugin expects v${EXPECTED_BACKEND_VERSION}. Restart the server to pick up updates.`, 'warn', 8000);
+        console.warn(`Stale backend adopted: version=${version} expected=${EXPECTED_BACKEND_VERSION} pid=${identity.pid} instance=${instance}`);
     }
 }
 

@@ -461,6 +461,14 @@ class TestAPIIntegration:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
+    def test_health_exposes_server_identity(self, client):
+        """The plugin's stale-server detection depends on these keys."""
+        data = client.get("/health").json()
+        assert data["server_version"] == "1.2.0"
+        assert isinstance(data["instance_id"], str) and len(data["instance_id"]) == 32
+        assert isinstance(data["pid"], int) and data["pid"] > 0
+        assert isinstance(data["started_at"], (int, float))
+
     def test_process_image_end_to_end(self, client, png_bytes):
         resp = client.post(
             "/process",

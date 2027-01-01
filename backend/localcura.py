@@ -8,6 +8,7 @@ import argparse
 import base64
 import hashlib
 import unicodedata
+import uuid
 import json
 import logging
 import os
@@ -200,6 +201,17 @@ def _db_count() -> int:
 # template semantics) so entries written by older versions are re-analyzed
 # instead of silently serving stale-format results forever.
 CACHE_SCHEMA_VERSION = "4"
+
+# Backend release version. The Eagle plugin compares this against the version
+# it expects so a forgotten long-running server from before an update is
+# surfaced as stale instead of silently adopted. Bump on every release that
+# ships backend changes.
+SERVER_VERSION = "1.2.0"
+
+# Random per-launch identity so clients can tell apart "the server I spawned"
+# from any other process answering on the same port.
+SERVER_INSTANCE_ID = uuid.uuid4().hex
+SERVER_STARTED_AT = time.time()
 
 
 def _cache_key(contents: bytes, options: Optional[Dict[str, Any]] = None) -> str:
@@ -1628,7 +1640,14 @@ async def api_key_check(request, call_next):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": app_instance.cfg.ollama_model}
+    return {
+        "status": "ok",
+        "model": app_instance.cfg.ollama_model,
+        "server_version": SERVER_VERSION,
+        "instance_id": SERVER_INSTANCE_ID,
+        "pid": os.getpid(),
+        "started_at": SERVER_STARTED_AT,
+    }
 
 
 @app.get("/cache/stats")

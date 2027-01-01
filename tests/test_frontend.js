@@ -18,6 +18,9 @@ const eagleMock = {
     storage: {
         getItem: async (k) => storageData[k] ?? null,
         setItem: async (k, v) => { storageData[k] = v; },
+        getItemSync: (k) => storageData[k] ?? null,
+        setItemSync: (k, v) => { storageData[k] = v; },
+        removeItemSync: (k) => { delete storageData[k]; },
     },
     item: {
         getSelected: async () => [],
@@ -63,8 +66,16 @@ const documentMock = {
     addEventListener() {},
 };
 
+// Mutable child_process mock — tests steer execSync/spawn behavior per case.
+const cpMock = {
+    spawn: () => ({ on() {}, stdout: { on() {} }, stderr: { on() {} }, kill() {}, unref() {} }),
+    execSync: () => '',
+    exec: () => {},
+};
+
 const sandbox = {
     console,
+    process: { platform: 'win32', env: {} },
     document: documentMock,
     window: {},
     eagle: eagleMock,
@@ -76,7 +87,7 @@ const sandbox = {
     require: (m) => {
         if (m === 'fs') return { readFileSync: () => Buffer.from(''), existsSync: () => false, writeFileSync() {}, mkdirSync() {} };
         if (m === 'path') return require('path');
-        if (m === 'child_process') return { spawn: () => ({ on() {}, stdout: { on() {} }, stderr: { on() {} }, kill() {}, unref() {} }), execSync: () => '', exec: () => {} };
+        if (m === 'child_process') return cpMock;
         if (m === 'crypto') return { createHash: () => ({ update() { return this; }, digest: () => 'hash' }) };
         throw new Error('unexpected require: ' + m);
     },
@@ -206,6 +217,57 @@ vm.runInContext(src, sandbox, { filename: 'script.js' });
     const noBare = cleanTags(['Genre/landscape']);
     check('bare category word dropped, value kept',
         noBare.length === 1 && noBare[0] === 'landscape', JSON.stringify(noBare));
+
+
+    // ---- server lifecycle: PID-recycle-safe orphan kill ----
+    const isOurs = vm.runInContext('isOurServerProcess', sandbox);
+
+    cpMock.execSync = () => 'python -m uvicorn backend.localcura:app --host 127.0.0.1 --port 8005';
+    check('isOurServerProcess: uvicorn localcura matches', isOurs(1234) === true);
+
+    cpMock.execSync = () => 'python backend/localcura.py --start-server --port 8005';
+    check('isOurServerProcess: direct script launch matches', isOurs(1234) === true);
+
+    cpMock.execSync = () => 'python -m uvicorn trading_platform.dashboard.app:app';
+    check('isOurServerProcess: foreign uvicorn rejected', isOurs(1234) === false);
+
+    cpMock.execSync = () => { throw new Error('process gone'); };
+    check('isOurServerProcess: dead process rejected safely', isOurs(1234) === false);
+
+    // killOrphanPid must NOT kill when verification fails (PID recycled)
+    storageData['cosmictagger_server_pid'] = '4567';
+    let killed = [];
+    cpMock.execSync = (cmd) => {
+        if (cmd.includes('Get-CimInstance')) return 'C:\\Windows\\notepad.exe notepad.exe';
+        if (cmd.includes('taskkill')) { killed.push(cmd); return ''; }
+        return '';
+    };
+    vm.runInContext('killOrphanPid()', sandbox);
+    check('orphan kill skips recycled PID (foreign process)', killed.length === 0, JSON.stringify(killed));
+    check('stored PID cleared after recycle detection', storageData['cosmictagger_server_pid'] == null);
+
+    // killOrphanPid DOES kill when the process is verified as ours
+    storageData['cosmictagger_server_pid'] = '4568';
+    killed = [];
+    cpMock.execSync = (cmd) => {
+        if (cmd.includes('Get-CimInstance')) return 'python.exe -m uvicorn backend.localcura:app';
+        if (cmd.includes('taskkill')) { killed.push(cmd); return ''; }
+        return '';
+    };
+    vm.runInContext('killOrphanPid()', sandbox);
+    check('orphan kill proceeds for verified localcura process', killed.length === 1 && killed[0].includes('/T'), JSON.stringify(killed));
+
+    // identity-aware adoption: stale external backend warns once per instance
+    const checkServerIdentity = vm.runInContext('checkServerIdentity', sandbox);
+    vm.runInContext('serverProcess = null', sandbox);
+    const realToast = vm.runInContext('toast', sandbox);
+    vm.runInContext('window.__warns = []; toast = (msg, type) => { if (type === "warn") window.__warns.push(msg); }', sandbox);
+    checkServerIdentity({ server_version: '1.1.0', instance_id: 'abc', pid: 1 });
+    checkServerIdentity({ server_version: '1.1.0', instance_id: 'abc', pid: 1 });
+    check('stale backend warns exactly once per instance', vm.runInContext('window.__warns.length', sandbox) === 1);
+    checkServerIdentity({ server_version: '1.2.0', instance_id: 'def', pid: 2 });
+    check('matching version does not warn', vm.runInContext('window.__warns.length', sandbox) === 1);
+    vm.runInContext('toast = undefined', sandbox);
 
     console.log(`\n${passed} passed, ${failed} failed`);
     process.exit(failed ? 1 : 0);

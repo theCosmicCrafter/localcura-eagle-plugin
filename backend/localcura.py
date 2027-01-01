@@ -1549,6 +1549,13 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
         # Catch-all for any remaining "Word: " prefix
         tag = re.sub(CATCH_ALL, "", tag)
         tag = tag.strip()
+        # Uniform case + ASCII folding across all media paths — the verifier
+        # only runs on the image path, so without this document/audio tags
+        # kept mixed case while image tags were lowercased. Done after prefix
+        # stripping so case-fixing cannot interfere with prefix detection,
+        # and before dedupe so "AI" and "ai" collapse to one tag.
+        tag = unicodedata.normalize("NFKD", tag).encode("ascii", "ignore").decode("ascii")
+        tag = tag.lower().strip()
         if tag and tag not in out:
             out.append(tag)
         elif original != tag:

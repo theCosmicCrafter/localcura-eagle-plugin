@@ -305,8 +305,11 @@ function cleanTags(tags) {
         let text = String(raw).trim();
         if (!text) continue;
 
-        // Strip category prefixes (including slash-containing ones like "Color/Tone:" and "Time/Season:") before splitting
-        const prefixRegex = /^(Subject|Genre|Lighting|Color\/Tone|Time\/Season|Similar Artist|Cinematography|Production|Mood|Instrumentation|Structure|Topic|Tone|Intent|Entity|subjects|genre|lighting|color_and_tone|time_or_season)\s*[:\-]\s*/i;
+        // Strip category prefixes (including slash-containing ones like "Color/Tone:"
+        // and chained combos like "Genre/Lighting:") before splitting
+        const CAT = '(?:Subject|Genre|Lighting|Color\\/Tone|Time\\/Season|Similar Artist|Cinematography|Production|Mood|Instrumentation|Structure|Topic|Tone|Intent|Entity|subjects|genre|lighting|color_and_tone|time_or_season)';
+        const prefixRegex = new RegExp(`^${CAT}(?:\\s*\\/\\s*${CAT})*\\s*[:\\-]\\s*`, 'i');
+        const bareCategoryRegex = new RegExp(`^${CAT}$`, 'i');
         text = text.replace(prefixRegex, '').trim();
         if (!text) continue;
 
@@ -320,6 +323,8 @@ function cleanTags(tags) {
             if (!cleaned) continue;
             const lower = cleaned.toLowerCase();
             if (TAG_STOPWORDS.has(lower)) continue;
+            // A bare category word ("Genre", "Subject") is never a useful tag
+            if (bareCategoryRegex.test(cleaned)) continue;
             if (lower.length <= 2 && lower !== '3d' && lower !== 'ai') continue;
             if (!out.includes(cleaned)) out.push(cleaned);
         }

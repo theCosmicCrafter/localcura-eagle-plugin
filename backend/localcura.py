@@ -1359,8 +1359,9 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
         r"^color_and_tone\s*[:\-]\s*",
         r"^time_or_season\s*[:\-]\s*",
     ]
-    # Catch-all: any word followed by colon at start
-    CATCH_ALL = r"^[A-Za-z][A-Za-z\s]*\s*[:\-]\s*"
+    # Catch-all: any word chain (incl. slash-chained categories like
+    # "Genre/Lighting: x") followed by colon at start
+    CATCH_ALL = r"^[A-Za-z][A-Za-z\s/]*\s*[:\-]\s*"
     
     out = []
     for tag in tag_list:

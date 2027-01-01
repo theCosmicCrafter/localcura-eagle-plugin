@@ -514,6 +514,17 @@ class TestAPIIntegration:
         assert "my-vocab" in combined
 
 
+class TestSanitizeTags:
+    def test_simple_prefix_stripped(self):
+        assert lc.sanitize_tags(["Subject: portrait"]) == ["portrait"]
+
+    def test_chained_slash_prefix_stripped(self):
+        assert lc.sanitize_tags(["Genre/Lighting: neon glow"]) == ["neon glow"]
+
+    def test_plain_values_untouched(self):
+        assert lc.sanitize_tags(["portrait", "neon lights", "3d"]) == ["portrait", "neon lights", "3d"]
+
+
 # --------------------------------------------------------------- regression
 
 class TestRegressions:

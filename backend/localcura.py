@@ -701,7 +701,13 @@ class Config:
     def __init__(self) -> None:
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/api")
         self.ollama_base_url = base_url
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3-vl:8b")
+        # The instruct variant, not the bare tag: qwen3-vl:8b is the
+        # thinking-trained variant which burns 2k-8k+ tokens per request on
+        # unsuppressible hidden reasoning (think:false cannot untrain it),
+        # intermittently exhausting the output budget and producing empty
+        # responses. The instruct variant answers directly — measured 14x
+        # fewer output tokens for identical extraction quality.
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3-vl:8b-instruct")
         self.eagle_library_path = os.getenv("EAGLE_LIBRARY_PATH")
         self.photography_template_path = Path(
             os.getenv("PHOTOGRAPHY_TEMPLATE", "templates/photography_template")
@@ -861,6 +867,28 @@ class OllamaClient:
                     logger.info("Ollama raw response keys: %s", list(data.keys()))
                     return data
                 except json.JSONDecodeError:
+                    # Upstream ollama parser bug (#20445): the qwen3-vl parser
+                    # starts in thinking state regardless of think=false, so a
+                    # plain (non-reasoning) answer can be misfiled entirely
+                    # into the thinking field with content left empty. Recover
+                    # by scanning thinking for a JSON object before retrying.
+                    thinking = result.get("message", {}).get("thinking", "") or ""
+                    recovered = None
+                    if thinking:
+                        start = thinking.find("{")
+                        end = thinking.rfind("}")
+                        if start != -1 and end > start:
+                            try:
+                                candidate = json.loads(thinking[start:end + 1])
+                                if isinstance(candidate, dict) and candidate:
+                                    recovered = candidate
+                            except json.JSONDecodeError:
+                                recovered = None
+                    if recovered is not None:
+                        logger.info(
+                            "Recovered analysis from thinking field (ollama parser misclassification)"
+                        )
+                        return recovered
                     logger.warning(
                         "Failed to parse JSON from Ollama (attempt %d/%d). Raw: %s",
                         attempt + 1,

@@ -563,3 +563,130 @@ class TestRegressions:
         source = Path(lc.__file__).read_text(encoding="utf-8")
         assert "import transformers" not in source
         assert "import accelerate" not in source
+
+
+class TestInvokeChatRobustness:
+    """Exercise the real _invoke_chat with requests.post mocked — the layer
+    where thinking-model pathologies actually live."""
+
+    def _install(self, monkeypatch, responses):
+        """responses: list of (content, thinking) per successive call."""
+        calls = []
+
+        class FakeResp:
+            status_code = 200
+            text = ""
+
+            def __init__(self, content, thinking):
+                self._content = content
+                self._thinking = thinking
+
+            def json(self):
+                return {"message": {"content": self._content, "thinking": self._thinking}}
+
+        def fake_post(url, json=None, timeout=None):
+            calls.append(json)
+            idx = min(len(calls) - 1, len(responses) - 1)
+            content, thinking = responses[idx]
+            return FakeResp(content, thinking)
+
+        monkeypatch.setattr(lc.requests, "post", fake_post)
+        return calls
+
+    def _client(self):
+        return lc.OllamaClient(lc.Config())
+
+    def test_normal_json_parsed(self, monkeypatch):
+        self._install(monkeypatch, [('{"description": "a cat"}', "")])
+        out = self._client()._invoke_chat("sys", {"role": "user", "content": "x"})
+        assert out["description"] == "a cat"
+
+    def test_answer_recovered_from_thinking_field(self, monkeypatch):
+        """Upstream parser bug #20445: plain answer misfiled into thinking."""
+        answer = '{"description": "a dog", "subjects": ["dog"]}'
+        self._install(monkeypatch, [("", answer)])
+        out = self._client()._invoke_chat("sys", {"role": "user", "content": "x"})
+        assert out["description"] == "a dog"
+
+    def test_reasoning_only_thinking_not_recovered(self, monkeypatch):
+        """Genuine reasoning with no JSON object must not false-positive."""
+        self._install(monkeypatch, [("", "Let me think about this image carefully...")])
+        out = self._client()._invoke_chat("sys", {"role": "user", "content": "x"})
+        assert "error" in out
+        assert out.get("retryable") is True
+
+    def test_inline_think_tags_stripped(self, monkeypatch):
+        content = '<think>some reasoning</think>{"description": "stripped"}'
+        self._install(monkeypatch, [(content, "")])
+        out = self._client()._invoke_chat("sys", {"role": "user", "content": "x"})
+        assert out["description"] == "stripped"
+
+    def test_retry_recovers_transient_empty(self, monkeypatch):
+        """First attempt empty, second valid — one retry, success."""
+        self._install(monkeypatch, [("", "no json here"), ('{"description": "second try"}', "")])
+        calls = self._install(monkeypatch, [("", "no json here"), ('{"description": "second try"}', "")])
+        out = self._client()._invoke_chat("sys", {"role": "user", "content": "x"})
+        assert out["description"] == "second try"
+        assert len(calls) == 2
+
+    def test_empty_object_rejected(self, monkeypatch):
+        self._install(monkeypatch, [("{}", "")])
+        out = self._client()._invoke_chat("sys", {"role": "user", "content": "x"})
+        assert "error" in out
+
+    def test_think_false_and_budget_in_payload(self, monkeypatch):
+        self._install(monkeypatch, [('{"a": 1}', "")])
+        calls = self._install(monkeypatch, [('{"a": 1}', "")])
+        self._client()._invoke_chat("sys", {"role": "user", "content": "x"})
+        payload = calls[0]
+        assert payload["think"] is False
+        assert payload["options"]["num_ctx"] >= 16384
+        assert payload["options"]["num_predict"] >= 8192
+
+
+class TestCacheIntegrity:
+    def test_error_results_never_cached(self, isolated_cache):
+        contents = b"some file bytes"
+        lc._set_cached(contents, {"error": "boom"}, {"model": "x"})
+        assert lc._get_cached(contents, {"model": "x"}) is None
+
+    def test_empty_analysis_treated_as_miss(self, isolated_cache):
+        contents = b"other bytes"
+        lc._set_cached(contents, {"file": "x", "tags": [], "description": None}, {"model": "x"})
+        assert lc._get_cached(contents, {"model": "x"}) is None
+
+    def test_valid_result_cached(self, isolated_cache):
+        contents = b"good bytes"
+        good = {"file": "x", "tags": ["cat"], "description": "a cat"}
+        lc._set_cached(contents, good, {"model": "x"})
+        hit = lc._get_cached(contents, {"model": "x"})
+        assert hit is not None and hit["description"] == "a cat"
+
+    def test_schema_version_in_key(self, isolated_cache):
+        contents = b"versioned"
+        key = lc._cache_key(contents, {"model": "x"})
+        old_version = lc.CACHE_SCHEMA_VERSION
+        try:
+            lc.CACHE_SCHEMA_VERSION = "different-version"
+            key2 = lc._cache_key(contents, {"model": "x"})
+            assert key != key2
+        finally:
+            lc.CACHE_SCHEMA_VERSION = old_version
+
+
+class TestTagCleaning:
+    def test_hyphenated_compounds_survive(self):
+        out = lc.sanitize_tags(["close-up macro", "pour-over coffee", "wide-angle lens"])
+        assert "close-up macro" in out
+        assert "pour-over coffee" in out
+        assert "wide-angle lens" in out
+
+    def test_category_prefixes_still_strip(self):
+        out = lc.sanitize_tags(["Genre: rock", "Mood - dark", "Lighting: soft"])
+        assert out == ["rock", "dark", "soft"]
+
+    def test_unicode_folded_not_stripped(self):
+        v = lc.TagVerifier(max_tags=10, min_len=2, max_len=30)
+        out = v.verify(["café counter", "naïve art"])["cleaned"]
+        assert "cafe counter" in out
+        assert "naive art" in out

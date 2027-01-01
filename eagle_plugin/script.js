@@ -1621,7 +1621,7 @@ function toggleSettingsPanel() {
                 <label>
                     <select id="modelSelect" onchange="updateSetting('selectedModel', this.value)" 
                             style="width:100%;background:var(--bg-app);color:var(--text-main);border:1px solid var(--border-subtle);border-radius:4px;padding:4px;">
-                        <option value="">${settings.selectedModel || 'Auto (qwen3-vl:8b)'}</option>
+                        <option value="">${settings.selectedModel || 'Auto (qwen3-vl:8b-instruct)'}</option>
                         ${availableModels.map(m => `<option value="${m.name}" ${settings.selectedModel === m.name ? 'selected' : ''}>${m.name} (${m.size_gb}GB) ${m.vision ? '👁' : ''}</option>`).join('')}
                     </select>
                 </label>

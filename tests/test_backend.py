@@ -295,10 +295,10 @@ class TestAudioDSP:
         feats = result["features"]
         bpm = feats.get("tempo_bpm")
         assert bpm is not None
-        # Autocorrelation on a bare click track cannot distinguish octave
-        # family members (60/120/240 all correlate perfectly); accepting the
-        # family is the honest contract for signal-only tempo estimation.
-        assert any(abs(bpm - cand) < 8 for cand in (60, 120, 240)), f"got {bpm}"
+        # Octave-error correction prefers the fundamental period: 120 must
+        # come back as ~120, not the half-tempo artifact (frame quantization
+        # accounts for the tolerance).
+        assert abs(bpm - 120) < 8, f"got {bpm}"
 
     def test_loudness_and_dynamics_present(self, tmp_path):
         pytest.importorskip("soundfile")

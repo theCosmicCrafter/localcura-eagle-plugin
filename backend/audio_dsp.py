@@ -72,6 +72,25 @@ def estimate_tempo(S: np.ndarray, sr: int, hop: int = HOP) -> Optional[float]:
     best = int(np.argmax(window)) + min_lag
     if window.max() < 0.3:
         return None  # no meaningful periodicity (white noise peaks ~0.06)
+
+    # Octave-error correction: a signal periodic at T also correlates at 2T,
+    # so the strongest peak can land on double the true lag (half the true
+    # tempo). If the half-lag correlates nearly as well, the shorter period
+    # is the fundamental. Iterate once more for the 4x case.
+    def _peak_near(lag: int) -> float:
+        lo = max(min_lag, lag - 1)
+        hi = min(len(ac) - 1, lag + 1)
+        return float(ac[lo:hi + 1].max()) if hi >= lo else 0.0
+
+    for _ in range(2):
+        half = best // 2
+        if half < min_lag:
+            break
+        if _peak_near(half) >= 0.55 * float(ac[best]):
+            best = half
+        else:
+            break
+
     return round(60.0 * frames_per_sec / best, 1)
 
 

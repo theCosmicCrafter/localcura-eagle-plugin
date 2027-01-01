@@ -10,13 +10,15 @@ import hashlib
 import json
 import logging
 import os
+import re
+import threading
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 import colorsys
@@ -25,41 +27,6 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif", "
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".aac", ".m4a", ".ogg"}
 TEXT_EXTENSIONS = {".txt", ".md", ".rtf", ".json", ".csv"}
-
-# Try to import cv2 for video processing
-try:
-    import cv2
-    HAVE_CV2 = True
-except ImportError:
-    HAVE_CV2 = False
-    logger.warning("OpenCV not available. Video processing will be disabled.")
-
-# Audio metadata extraction
-try:
-    from mutagen import File as MutagenFile
-    HAVE_MUTAGEN = True
-except ImportError:
-    HAVE_MUTAGEN = False
-MAX_TEXT_CHARS = 6000
-MAX_IMAGE_SIZE = (1024, 1024)  # Max dimensions for processing
-MAX_FILE_SIZE_MB = 50  # Max file size in MB
-TAG_FIELDS = {
-    "subjects",
-    "genre",
-    "lighting",
-    "color_and_tone",
-    "time_or_season",
-    "similar_artists",
-    "mood",
-    "instrumentation",
-    "structure",
-    "production",
-    "topics",
-    "tone",
-    "intent",
-    "entities",
-    "similar_authors",
-}
 
 load_dotenv()
 
@@ -76,19 +43,64 @@ logging.basicConfig(
 )
 logger = logging.getLogger("localcura")
 
+# Try to import cv2 for video processing
+try:
+    import cv2
+    HAVE_CV2 = True
+except ImportError:
+    HAVE_CV2 = False
+    logger.warning("OpenCV not available. Video processing will be disabled.")
+
+# Audio metadata extraction
+try:
+    from mutagen import File as MutagenFile
+    HAVE_MUTAGEN = True
+except ImportError:
+    HAVE_MUTAGEN = False
+
+MAX_TEXT_CHARS = 6000
+MAX_IMAGE_SIZE = (1024, 1024)  # Max dimensions for processing
+MAX_FILE_SIZE_MB = 50  # Max file size in MB
+TAG_FIELDS = {
+    "subjects",
+    "genre",
+    "lighting",
+    "color_and_tone",
+    "time_or_season",
+    "similar_artists",
+    "mood",
+    "instrumentation",
+    "structure",
+    "production",
+    "production_traits",
+    "production_quality",
+    "cinematography",
+    "topics",
+    "primary_topics",
+    "tone",
+    "intent",
+    "audience_and_intent",
+    "entities",
+    "named_entities",
+    "similar_authors",
+}
+
 # Simple in-memory LRU cache for analysis results
 _analysis_cache: Dict[str, Dict[str, Any]] = {}
 _CACHE_MAX_SIZE = 500
 
-def _cache_key(contents: bytes) -> str:
-    return hashlib.sha256(contents).hexdigest()
+def _cache_key(contents: bytes, options: Optional[Dict[str, Any]] = None) -> str:
+    h = hashlib.sha256(contents)
+    if options:
+        h.update(json.dumps(options, sort_keys=True, default=str).encode("utf-8"))
+    return h.hexdigest()
 
-def _get_cached(contents: bytes) -> Optional[Dict[str, Any]]:
-    key = _cache_key(contents)
+def _get_cached(contents: bytes, options: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    key = _cache_key(contents, options)
     return _analysis_cache.get(key)
 
-def _set_cached(contents: bytes, result: Dict[str, Any]) -> None:
-    key = _cache_key(contents)
+def _set_cached(contents: bytes, result: Dict[str, Any], options: Optional[Dict[str, Any]] = None) -> None:
+    key = _cache_key(contents, options)
     if len(_analysis_cache) >= _CACHE_MAX_SIZE:
         # Evict oldest entry (simple: clear half)
         keys = list(_analysis_cache.keys())
@@ -355,7 +367,7 @@ class TagVerifier:
         return max(0.0, score), issues
 
 
-def extract_audio_metadata
+def extract_audio_metadata(filepath: str, contents: bytes) -> Dict[str, Any]:
     """Extract metadata from audio bytes. Falls back to basic heuristics."""
     info: Dict[str, Any] = {"format": Path(filepath).suffix.lower(), "duration": None, "bitrate": None, "sample_rate": None, "channels": None}
     if HAVE_MUTAGEN:
@@ -505,9 +517,11 @@ class Config:
 class OllamaClient:
     """Thin wrapper around the Ollama chat endpoint."""
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, check_model_on_init: bool = True):
         self.cfg = cfg
-        self._ensure_model_exists()
+        if check_model_on_init and os.getenv("LOCALCURA_SKIP_MODEL_CHECK", "").lower() not in ("1", "true"):
+            # Run model check in background so server startup is not blocked by a model pull
+            threading.Thread(target=self._ensure_model_exists, daemon=True).start()
 
     def _ensure_model_exists(self) -> None:
         """Check if model exists, if not, pull it."""
@@ -542,14 +556,17 @@ class OllamaClient:
         except Exception as e:
             logger.error("Error ensuring model exists: %s", e)
 
-    def _invoke_chat(self, prompt: str, user_payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _invoke_chat(
+        self, prompt: str, user_payload: Dict[str, Any], model: Optional[str] = None
+    ) -> Dict[str, Any]:
         base = self.cfg.ollama_base_url.rstrip("/")
         if not base.endswith("/api"):
             base += "/api"
         url = f"{base}/chat"
+        active_model = model or self.cfg.ollama_model
 
         payload = {
-            "model": self.cfg.ollama_model,
+            "model": active_model,
             "stream": False,
             "format": "json",
             "messages": [
@@ -566,7 +583,7 @@ class OllamaClient:
             logger.info(
                 "Sending request to Ollama at %s (model: %s)...",
                 url,
-                self.cfg.ollama_model,
+                active_model,
             )
             # Aligned with Ollama defaults: NUM_PARALLEL=1 means sequential processing
             # 120s timeout allows for slower vision model inference on large images
@@ -623,22 +640,28 @@ class OllamaClient:
             logger.error("Ollama inference failed: %s", e)
             return {"error": str(e)}
 
-    def analyze_image(self, image: Image.Image, prompt: str) -> Dict[str, Any]:
+    def analyze_image(
+        self, image: Image.Image, prompt: str, model: Optional[str] = None
+    ) -> Dict[str, Any]:
         buffered = BytesIO()
         image.save(buffered, format="JPEG")
         img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
         return self._invoke_chat(
             prompt,
             {"role": "user", "content": "Analyze this image.", "images": [img_str]},
+            model=model,
         )
 
-    def analyze_text(self, text: str, prompt: str) -> Dict[str, Any]:
+    def analyze_text(
+        self, text: str, prompt: str, model: Optional[str] = None
+    ) -> Dict[str, Any]:
         return self._invoke_chat(
             prompt,
             {
                 "role": "user",
                 "content": f"Analyze this text and follow the template strictly:\n\n{text}",
             },
+            model=model,
         )
 
 
@@ -656,32 +679,61 @@ class LocalCuraApp:
         self.video_template = load_json_template(self.cfg.video_template_path)
         self.rename_template = load_json_template(self.cfg.rename_template_path)
 
-    def process_file(self, filepath: Path) -> Dict[str, Any]:
+    def process_file(
+        self, filepath: Path, options: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """Process a local file."""
         try:
             contents = filepath.read_bytes()
-            return self._process_blob(filepath.name, contents, None)
+            return self._process_blob(filepath.name, contents, None, options=options)
         except Exception as e:
             logger.error("Error processing file %s: %s", filepath, e)
             return {"error": str(e)}
 
-    def process_upload(self, file: UploadFile) -> Dict[str, Any]:
+    def process_upload(
+        self, file: UploadFile, options: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """Process an uploaded file."""
         try:
             contents = file.file.read()
-            return self._process_blob(file.filename, contents, file.content_type)
+            return self._process_blob(file.filename, contents, file.content_type, options=options)
         except Exception as e:
             logger.error("Error processing upload: %s", e)
             return {"error": str(e)}
 
     def _process_blob(
-        self, filename: str, contents: bytes, content_type: Optional[str]
+        self,
+        filename: str,
+        contents: bytes,
+        content_type: Optional[str],
+        options: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        opts = options or {}
+        model_override = opts.get("model") or None
+        enable_compression = opts.get("enable_compression", True)
+        extract_metadata = opts.get(
+            "extract_metadata",
+            os.getenv("EXTRACT_METADATA", "true").lower() == "true",
+        )
+        extract_colors = opts.get(
+            "extract_colors",
+            os.getenv("EXTRACT_COLORS", "true").lower() == "true",
+        )
+        verify_tags = opts.get("verify_tags", True)
+        max_tags = int(opts.get("max_tags") or os.getenv("MAX_TAGS", "30"))
+        cache_opts = {
+            "model": model_override or self.cfg.ollama_model,
+            "extract_metadata": extract_metadata,
+            "extract_colors": extract_colors,
+            "verify_tags": verify_tags,
+            "max_tags": max_tags,
+        }
+
         media_kind = determine_media_kind(filename or "", content_type)
 
         # Check cache (skip for text since contents may vary by read mode)
         if media_kind != "text":
-            cached = _get_cached(contents)
+            cached = _get_cached(contents, cache_opts)
             if cached:
                 logger.info("Cache hit for %s", filename)
                 # Sanitize cached tags in case they were stored with old prefixes
@@ -708,11 +760,12 @@ class LocalCuraApp:
             try:
                 image = Image.open(BytesIO(contents)).convert("RGB")
                 # Compress large images before sending to LLM
-                image = compress_image_if_needed(image)
+                if enable_compression:
+                    image = compress_image_if_needed(image)
                 
                 # Extract ComfyUI metadata if enabled
                 metadata = {}
-                if os.getenv("EXTRACT_METADATA", "true").lower() == "true":
+                if extract_metadata:
                     import tempfile
                     with tempfile.NamedTemporaryFile(suffix=Path(filename).suffix, delete=False) as tmp:
                         tmp.write(contents)
@@ -725,18 +778,18 @@ class LocalCuraApp:
                         except:
                             pass
                 
-                analysis = self.client.analyze_image(image, prompt)
+                analysis = self.client.analyze_image(image, prompt, model=model_override)
                 result = self._format_result(filename, analysis, media_kind)
                 
                 # Extract color palette
-                if os.getenv("EXTRACT_COLORS", "true").lower() == "true":
+                if extract_colors:
                     cv = ColorExtractor(n_dominant=5)
                     result["color_palette"] = cv.extract(image)
                 
                 # Apply 3-layer tag verification
-                if "tags" in result:
+                if verify_tags and "tags" in result:
                     verifier = TagVerifier(
-                        max_tags=int(os.getenv("MAX_TAGS", "30")),
+                        max_tags=max_tags,
                         min_len=int(os.getenv("MIN_TAG_LENGTH", "2")),
                         max_len=int(os.getenv("MAX_TAG_LENGTH", "25")),
                     )
@@ -746,11 +799,11 @@ class LocalCuraApp:
                 result["metadata"] = metadata
                 # Final sanitize pass on tags before caching and returning
                 if "tags" in result and isinstance(result["tags"], list):
-                    result["tags"] = sanitize_tags(result["tags"])
+                    result["tags"] = sanitize_tags(result["tags"])[:max_tags]
                 if "verified_tags" in result and isinstance(result["verified_tags"], dict):
                     cleaned = result["verified_tags"].get("cleaned", [])
-                    result["verified_tags"]["cleaned"] = sanitize_tags(cleaned)
-                _set_cached(contents, result)
+                    result["verified_tags"]["cleaned"] = sanitize_tags(cleaned)[:max_tags]
+                _set_cached(contents, result, cache_opts)
                 return result
             except Exception as e:
                 logger.error("Error processing image %s: %s", filename, e)
@@ -763,11 +816,11 @@ class LocalCuraApp:
 
         if media_kind == "text":
             text_payload = truncate_text_payload(contents)
-            analysis = self.client.analyze_text(text_payload, prompt)
+            analysis = self.client.analyze_text(text_payload, prompt, model=model_override)
             result = self._format_result(filename, analysis, media_kind)
             if "tags" in result and isinstance(result["tags"], list):
-                result["tags"] = sanitize_tags(result["tags"])
-            _set_cached(contents, result)
+                result["tags"] = sanitize_tags(result["tags"])[:max_tags]
+            _set_cached(contents, result, cache_opts)
             return result
 
         if media_kind == "video":
@@ -794,15 +847,15 @@ class LocalCuraApp:
                 for i, frame in enumerate(frames):
                     logger.info("Analyzing video frame %d/%d for %s", i+1, len(frames), filename)
                     frame = compress_image_if_needed(frame)
-                    analysis = self.client.analyze_image(frame, prompt)
+                    analysis = self.client.analyze_image(frame, prompt, model=model_override)
                     all_analyses.append(analysis)
                 
                 # Merge analyses from all frames
                 merged_analysis = self._merge_video_analyses(all_analyses)
                 result = self._format_result(filename, merged_analysis, media_kind)
                 if "tags" in result and isinstance(result["tags"], list):
-                    result["tags"] = sanitize_tags(result["tags"])
-                _set_cached(contents, result)
+                    result["tags"] = sanitize_tags(result["tags"])[:max_tags]
+                _set_cached(contents, result, cache_opts)
                 return result
                 
             except Exception as e:
@@ -819,12 +872,12 @@ class LocalCuraApp:
                 audio_info = extract_audio_metadata(filename, contents)
                 text_payload = audio_info["text"]
                 prompt = self._build_prompt(media_kind)
-                analysis = self.client.analyze_text(text_payload, prompt)
+                analysis = self.client.analyze_text(text_payload, prompt, model=model_override)
                 result = self._format_result(filename, analysis, media_kind)
                 result["audio_metadata"] = audio_info["metadata"]
                 if "tags" in result and isinstance(result["tags"], list):
-                    result["tags"] = sanitize_tags(result["tags"])
-                _set_cached(contents, result)
+                    result["tags"] = sanitize_tags(result["tags"])[:max_tags]
+                _set_cached(contents, result, cache_opts)
                 return result
             except Exception as e:
                 logger.error("Error processing audio %s: %s", filename, e)
@@ -945,7 +998,7 @@ class LocalCuraApp:
             "tags": tags,
             "analysis": normalized,
             "suggested_name": normalized.get("suggested_name"),
-            "description": normalized.get("description"),
+            "description": normalized.get("description") or normalized.get("synopsis"),
             "aesthetic": round(aesthetic, 1),
         }
 
@@ -1126,7 +1179,7 @@ def cache_clear():
 @app.get("/models")
 def list_models():
     """List installed Ollama models with vision capability detection."""
-    base = app_instance.cfg.ollama_base_url.rstrip("/api").rstrip("/")
+    base = app_instance.cfg.ollama_base_url.rstrip("/").removesuffix("/api")
     try:
         resp = requests.get(f"{base}/api/tags", timeout=5)
         resp.raise_for_status()
@@ -1155,8 +1208,17 @@ def list_models():
 
 
 @app.post("/process")
-def process(file: UploadFile = File(...)):
-    return app_instance.process_upload(file)
+def process(
+    file: UploadFile = File(...),
+    options: Optional[str] = Form(None),
+):
+    parsed_opts: Dict[str, Any] = {}
+    if options:
+        try:
+            parsed_opts = json.loads(options)
+        except json.JSONDecodeError:
+            parsed_opts = {}
+    return app_instance.process_upload(file, options=parsed_opts)
 
 
 @app.post("/process/batch")
@@ -1186,6 +1248,7 @@ async def process_batch(files: List[UploadFile] = File(...)):
 async def process_batch_paths(payload: Dict[str, Any]):
     """Process files by their local file paths."""
     paths = payload.get("paths", [])
+    options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
     if not paths:
         return {"total": 0, "results": []}
 
@@ -1198,7 +1261,7 @@ async def process_batch_paths(payload: Dict[str, Any]):
                 errors.append({"path": p, "error": "File not found"})
                 results.append({"path": p, "error": "File not found"})
                 continue
-            result = app_instance.process_file(file_path)
+            result = app_instance.process_file(file_path, options=options)
             result["path"] = p
             results.append(result)
             if "error" in result:

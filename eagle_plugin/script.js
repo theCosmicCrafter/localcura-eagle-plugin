@@ -187,7 +187,6 @@ const DEFAULT_SETTINGS = {
     enableSimilarityGrouping: true,
     similarityThreshold: 8,  // Hamming distance for grouping
     enableResume: true,
-    enableProgressiveEnhancement: false,
     autoStartServer: true,
     projectRoot: '',
     pythonPath: '',
@@ -196,6 +195,10 @@ const DEFAULT_SETTINGS = {
     maxTags: 30,
     verifyTags: true,
     selectedModel: '',
+    enableRename: false,
+    enablePreview: false,
+    aestheticScoring: true,
+    tagLearning: true,
 };
 
 // Load settings from Eagle storage
@@ -427,7 +430,7 @@ async function startServer() {
             console.warn("Could not detect library path:", e);
         }
 
-        const args = ["-m", "uvicorn", "backend.localcura:app", "--host", "0.0.0.0", "--port", "8005"];
+        const args = ["-m", "uvicorn", "backend.localcura:app", "--host", "127.0.0.1", "--port", "8005"];
 
         const env = { ...process.env };
         if (libPath) {
@@ -665,6 +668,8 @@ function getBackendOptions() {
         verify_tags: Boolean(settings.verifyTags),
         max_tags: Number(settings.maxTags) || 30,
         enable_compression: Boolean(settings.enableCompression),
+        aesthetic_scoring: Boolean(settings.aestheticScoring),
+        preferred_tags: settings.tagLearning ? getPreferredTags() : [],
     };
 }
 
@@ -677,6 +682,108 @@ function extractAnnotation(result) {
         result.analysis?.summary ||
         ''
     );
+}
+
+// ---- Tag vocabulary learning ----------------------------------------------
+// Frequency map of tags actually written to the library; the top ones are
+// sent to the backend as preferred vocabulary so the model reuses the
+// library's own terms instead of inventing near-duplicates.
+const VOCAB_KEY = 'cosmictagger_tag_vocab';
+let tagVocab = {};
+
+async function loadTagVocab() {
+    try {
+        const stored = await eagle.storage.getItem(VOCAB_KEY);
+        if (stored) tagVocab = JSON.parse(stored) || {};
+    } catch (e) {
+        console.warn('Failed to load tag vocabulary:', e);
+    }
+}
+
+function learnTags(tags) {
+    if (!settings.tagLearning || !Array.isArray(tags) || tags.length === 0) return;
+    let changed = false;
+    for (const t of tags) {
+        const key = String(t).toLowerCase().trim();
+        if (!key || key.length < 2) continue;
+        tagVocab[key] = (tagVocab[key] || 0) + 1;
+        changed = true;
+    }
+    if (changed) {
+        // Cap the map so storage doesn't grow unbounded
+        const entries = Object.entries(tagVocab);
+        if (entries.length > 500) {
+            entries.sort((a, b) => b[1] - a[1]);
+            tagVocab = Object.fromEntries(entries.slice(0, 500));
+        }
+        eagle.storage.setItem(VOCAB_KEY, JSON.stringify(tagVocab)).catch(() => {});
+    }
+}
+
+function getPreferredTags(limit = 50) {
+    return Object.entries(tagVocab)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, limit)
+        .map(([tag]) => tag);
+}
+
+function sanitizeFileName(name) {
+    if (!name) return '';
+    let clean = String(name)
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    // Strip trailing dots/spaces (invalid on Windows) and cap length
+    clean = clean.replace(/[. ]+$/, '');
+    return clean.slice(0, 120).trim();
+}
+
+// Consolidated writer: merges tags, sets rating/annotation, optional rename.
+// Returns the final tag list written to the item.
+async function applyResultToItem(item, result) {
+    const rawNewTags = result.tags || [];
+    const cleanExisting = cleanTags(item.tags || []);
+    const cleanNew = cleanTags(rawNewTags);
+    const finalTags = [...new Set([...cleanExisting, ...cleanNew])];
+
+    // Rating: map backend aesthetic (0-10) to Eagle stars (1-5) only when a score is present
+    let rating = typeof item.star === 'number' ? item.star : 0;
+    const kind = result.media_kind || result.type;
+    if (kind !== 'audio' && typeof result.aesthetic === 'number' && result.aesthetic > 0) {
+        rating = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
+    }
+
+    item.tags = finalTags;
+    if (rating > 0) {
+        item.star = Math.max(1, Math.min(5, Math.floor(rating)));
+    }
+    const annotation = extractAnnotation(result);
+    if (annotation) {
+        item.annotation = annotation;
+    }
+
+    // Opt-in rename: the LLM's suggested_name finally gets applied
+    if (settings.enableRename && result.suggested_name) {
+        const renamed = sanitizeFileName(result.suggested_name);
+        if (renamed && renamed.toLowerCase() !== String(item.name).toLowerCase()) {
+            item.name = renamed;
+        }
+    }
+
+    await item.save();
+    learnTags(finalTags);
+    return finalTags;
+}
+
+// Preview-aware dispatcher: stash for review or write immediately.
+let previewItems = [];  // { item, result, editedTags }
+
+async function handleResult(item, result) {
+    if (settings.enablePreview) {
+        previewItems.push({ item, result, editedTags: null });
+    } else {
+        await applyResultToItem(item, result);
+    }
 }
 
 // Process a single item with retry logic and response time tracking
@@ -722,31 +829,8 @@ async function processSingleItem(item, abortController, attempt = 1) {
             return { success: false, skipped: true };
         }
 
-        // 4. Update Eagle
-        let rawNewTags = result.tags || [];
-
-        const cleanExisting = cleanTags(item.tags || []);
-        const cleanNew = cleanTags(rawNewTags);
-        const finalTags = [...new Set([...cleanExisting, ...cleanNew])];
-
-        // Rating: map backend aesthetic (0-10) to Eagle stars (1-5) only when a score is present
-        let rating = typeof item.star === 'number' ? item.star : 0;
-        const kind = result.media_kind || result.type;
-        if (kind !== 'audio' && typeof result.aesthetic === 'number' && result.aesthetic > 0) {
-            rating = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
-        }
-
-        // Save changes
-        item.tags = finalTags;
-        if (rating > 0) {
-            item.star = Math.max(1, Math.min(5, Math.floor(rating)));
-        }
-        const annotation = extractAnnotation(result);
-        if (annotation) {
-            item.annotation = annotation;
-        }
-
-        await item.save();
+        // 4. Update Eagle (or stash for preview review)
+        await handleResult(item, result);
 
         // Show results panel
         showResultPanel(item, result);
@@ -840,28 +924,8 @@ async function processBatchChunk(items, abortController) {
             }
 
             try {
-                let rawNewTags = result.tags || [];
-                console.log(`[Batch] Item ${i} (${item.name}) tags:`, rawNewTags.slice(0, 10));
-
-                const cleanExisting = cleanTags(item.tags || []);
-                const cleanNew = cleanTags(rawNewTags);
-                const finalTags = [...new Set([...cleanExisting, ...cleanNew])];
-
-                // Rating: map backend aesthetic (0-10) to Eagle stars (1-5) only when a score is present
-                let rating = typeof item.star === 'number' ? item.star : 0;
-                if (result.media_kind !== 'audio' && typeof result.aesthetic === 'number' && result.aesthetic > 0) {
-                    rating = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
-                }
-
-                item.tags = finalTags;
-                if (rating > 0) {
-                    item.star = Math.max(1, Math.min(5, Math.floor(rating)));
-                }
-                const annotation = extractAnnotation(result);
-                if (annotation) {
-                    item.annotation = annotation;
-                }
-                await item.save();
+                console.log(`[Batch] Item ${i} (${item.name}) tags:`, (result.tags || []).slice(0, 10));
+                await handleResult(item, result);
                 updateQueueItem(item.id, 'success');
             } catch (saveErr) {
                 console.error(`[Batch] Item ${i} save error:`, saveErr);
@@ -888,17 +952,21 @@ async function processBatchChunk(items, abortController) {
             }
         }
 
-        // Build return results preserving backend metadata, palette, and aesthetic score
+        // Build return results preserving backend metadata, palette, and aesthetic score.
+        // Tags are the merged set (existing + new) computed here rather than read back
+        // from the item, so propagation is correct in preview mode too (nothing saved yet).
         const propagationResults = [];
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
             const backendRes = backendResults[i] || {};
+            const mergedTags = [...new Set([
+                ...cleanTags(item.tags || []),
+                ...cleanTags(backendRes.tags || []),
+            ])];
             propagationResults.push({
                 ...backendRes,
                 id: item.id,
-                tags: item.tags,
-                star: item.star,
-                annotation: item.annotation,
+                tags: mergedTags,
             });
         }
         return { success: true, results: propagationResults };
@@ -928,42 +996,40 @@ async function groupSimilarItems(items) {
     if (imageItems.length < 2) return { representatives: items, skipMap: {} };
     
     try {
-        // Send all image paths to similarity endpoint
-        const paths = imageItems.map(item => item.filePath).filter(Boolean);
-        if (paths.length < 2) return { representatives: items, skipMap: {} };
-        
-        const formData = new FormData();
-        const fs = require('fs');
-        for (let i = 0; i < Math.min(paths.length, 50); i++) { // cap at 50 for performance
-            const buf = fs.readFileSync(paths[i]);
-            formData.append('files', new Blob([buf]), imageItems[i].name + '.' + imageItems[i].ext);
-        }
-        
-        const res = await apiFetch(`${API_URL}/similarity/group?threshold=${settings.similarityThreshold}`, {
+        // Server-side grouping by paths: backend reads files directly — no
+        // upload of image bytes, no 50-image cap. Indices in the response
+        // align with withPaths (items lacking a path are excluded upfront).
+        const withPaths = imageItems.filter(item => !!item.filePath);
+        if (withPaths.length < 2) return { representatives: items, skipMap: {} };
+        const paths = withPaths.map(item => item.filePath);
+
+        const res = await apiFetch(`${API_URL}/similarity/group/paths`, {
             method: 'POST',
-            body: formData
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paths, threshold: settings.similarityThreshold })
         });
-        
+
         if (!res.ok) return { representatives: items, skipMap: {} };
-        
+
         const data = await res.json();
         const groups = data.groups || [];
         if (groups.length === 0) return { representatives: items, skipMap: {} };
-        
-        // Build skip map: representative index -> list of duplicate indices (in imageItems)
+
+        // Build skip map: representative id -> list of duplicate ids
         const skipMap = {};
         const representatives = [];
         const used = new Set();
-        
+
         for (const group of groups) {
             const indices = group.indices || [];
             if (indices.length < 2) continue;
             const repIdx = indices[0];
-            const repItem = imageItems[repIdx];
+            const repItem = withPaths[repIdx];
+            if (!repItem) continue;
             representatives.push(repItem);
             used.add(repItem.id);
             skipMap[repItem.id] = indices.slice(1).map(idx => {
-                const dup = imageItems[idx];
+                const dup = withPaths[idx];
                 if (dup) {
                     used.add(dup.id);
                     return dup.id;
@@ -971,21 +1037,21 @@ async function groupSimilarItems(items) {
                 return null;
             }).filter(Boolean);
         }
-        
+
         // Add non-grouped items as their own representatives
         for (const item of imageItems) {
             if (!used.has(item.id)) {
                 representatives.push(item);
             }
         }
-        
+
         // Add non-image items back
         const nonImageItems = items.filter(item => !imageItems.includes(item));
         representatives.push(...nonImageItems);
-        
+
         toast(`Grouped ${groups.length} similarity sets, skipping ${Object.values(skipMap).flat().length} duplicates`, 'info');
         return { representatives, skipMap };
-        
+
     } catch (e) {
         console.warn('Similarity grouping failed:', e);
         return { representatives: items, skipMap: {} };
@@ -1001,21 +1067,11 @@ async function propagateTags(repItem, dupIds, resultsMap) {
         try {
             const dupItem = await eagle.item.get({ id: dupId });
             if (!dupItem) continue;
-            
-            let rawNewTags = result.tags || [];
-            
-            const cleanExisting = cleanTags(dupItem.tags || []);
-            const cleanNew = cleanTags(rawNewTags);
-            dupItem.tags = [...new Set([...cleanExisting, ...cleanNew])];
-            
-            if (typeof result.aesthetic === 'number' && result.aesthetic > 0) {
-                dupItem.star = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
-            }
-            const annotation = extractAnnotation(result);
-            if (annotation) {
-                dupItem.annotation = annotation;
-            }
-            await dupItem.save();
+
+            // Copy the representative's tags as the duplicate's new tags;
+            // applyResultToItem merges them with the duplicate's existing ones.
+            const dupResult = { ...result, suggested_name: null };  // never rename duplicates
+            await handleResult(dupItem, dupResult);
             updateQueueItem(dupId, 'success');
             processedCount++;
             processedCountEl.textContent = processedCount;
@@ -1034,11 +1090,32 @@ async function processImages() {
     console.log('[Process] Selected items:', items.length, items.map(i => i.name));
     if (items.length === 0) return;
 
+    // Resume: skip items already processed in a previous interrupted batch.
+    // Skip-by-ID is stable across sessions, unlike count-based tracking.
+    const processedIds = [];
+    if (settings.enableResume) {
+        const state = await loadBatchState();
+        if (state && Array.isArray(state.processedIds) && state.processedIds.length) {
+            const done = new Set(state.processedIds);
+            const remaining = items.filter(i => !done.has(i.id));
+            const skipped = items.length - remaining.length;
+            if (skipped > 0 && remaining.length > 0) {
+                items = remaining;
+                processedIds.push(...state.processedIds);
+                toast(`Resuming batch: skipping ${skipped} already-processed item${skipped === 1 ? '' : 's'}`, 'info');
+            } else if (skipped > 0 && remaining.length === 0) {
+                // Everything selected was already processed — treat as a fresh run
+                await clearBatchState();
+                toast('These items were all processed in the previous batch — starting fresh', 'info');
+            }
+        }
+    }
+
     isProcessing = true;
     abortController = new AbortController();
     processedCount = 0;
     totalItems = items.length;
-    
+
     // Reset adaptive chunking for new batch
     responseTimeHistory = [];
     adaptiveChunkSize = settings.chunkSize;
@@ -1064,38 +1141,37 @@ async function processImages() {
         skipMap = grouped.skipMap || {};
     }
 
-    const processedIds = [];
     // Save batch state for resume capability
     if (settings.enableResume) {
         saveBatchState(allItems, processedIds);
     }
 
-    const chunkSize = CHUNK_SIZE();
-    const totalChunks = Math.ceil(workItems.length / chunkSize);
     const resultsMap = {}; // repId -> result, for propagation
-    toast(`Starting batch analysis for ${workItems.length} items in ${totalChunks} chunks (size: ${chunkSize})...`, "info");
+    toast(`Starting batch analysis for ${workItems.length} items (adaptive chunking)...`, "info");
 
     let aborted = false;
     try {
-    // Process in chunks
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    // Process in chunks — dynamic sizing so adaptive chunking actually adapts:
+    // the slice window is re-read after every chunk.
+    let cursor = 0;
+    let chunkIndex = 0;
+    while (cursor < workItems.length) {
         if (abortController.signal.aborted) {
             aborted = true;
             toast("Batch processing stopped by user.", "warn");
             break;
         }
 
-        const start = chunkIndex * chunkSize;
-        const end = Math.min(start + chunkSize, workItems.length);
-        const chunk = workItems.slice(start, end);
-        
         // Get fresh config (adaptive chunking may have changed it)
         const currentChunkSize = CHUNK_SIZE();
         const itemDelay = ITEM_DELAY_MS();
         const chunkDelay = CHUNK_DELAY_MS();
 
-        console.log(`[Chunk] Processing chunk ${chunkIndex + 1}/${totalChunks}, items:`, chunk.map(i => i.name));
-        log(`Processing chunk ${chunkIndex + 1}/${totalChunks} (${chunk.length} items, chunk size: ${currentChunkSize})...`, 'info', { toast: false });
+        const chunk = workItems.slice(cursor, cursor + currentChunkSize);
+        chunkIndex++;
+
+        console.log(`[Chunk] Processing chunk ${chunkIndex}, items:`, chunk.map(i => i.name));
+        log(`Processing chunk ${chunkIndex} (${chunk.length} items, chunk size: ${currentChunkSize})...`, 'info', { toast: false });
 
         // Use server-side batch processing for file paths (much faster)
         const allHavePaths = chunk.every(item => !!item.filePath);
@@ -1134,7 +1210,7 @@ async function processImages() {
                 if (result.success && result.result) {
                     resultsMap[chunk[i].id] = result.result;
                 }
-                
+
                 // Save progress for resume
                 if (settings.enableResume && result.success) {
                     processedIds.push(chunk[i].id);
@@ -1148,9 +1224,11 @@ async function processImages() {
             }
         }
 
+        cursor += chunk.length;
+
         // Delay between chunks (except after the last chunk)
-        if (chunkIndex < totalChunks - 1 && !abortController.signal.aborted) {
-            log(`Chunk ${chunkIndex + 1} complete. Pausing before next chunk...`, 'info', { toast: false });
+        if (cursor < workItems.length && !abortController.signal.aborted) {
+            log(`Chunk ${chunkIndex} complete. Pausing before next chunk...`, 'info', { toast: false });
             await delay(chunkDelay);
         }
     }
@@ -1177,16 +1255,140 @@ async function finishProcessing(allItems, skipMap, resultsMap, aborted = false) 
     if (!aborted && settings.enableResume) {
         await clearBatchState();
     }
-    
+
     isProcessing = false;
     abortController = null;
     lastActivity.textContent = aborted ? "Batch Stopped" : "Batch Complete";
     updateUIState();
 
+    // Preview mode: hand the stashed results to the review panel instead of
+    // having written anything to Eagle yet.
+    if (previewItems.length > 0) {
+        const skippedNote = aborted ? ' (batch was stopped — review covers completed items only)' : '';
+        toast(`${previewItems.length} item${previewItems.length === 1 ? '' : 's'} ready for review${skippedNote}`, 'info');
+        showPreviewPanel();
+    }
+
     // Clean up memory (object URLs)
     cleanupQueueMemory();
 
     // Tags saved via item.save() — no full reload needed
+}
+
+// ---- Preview-before-save review panel --------------------------------------
+
+function showPreviewPanel() {
+    // Remove any existing panel
+    const existing = document.getElementById('previewPanel');
+    if (existing) existing.remove();
+
+    const panel = document.createElement('div');
+    panel.id = 'previewPanel';
+    panel.style.cssText = `
+        position: fixed; top: 60px; left: 10px; right: 10px; bottom: 60px;
+        background: var(--bg-card); border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-lg); z-index: 950;
+        display: flex; flex-direction: column;
+        box-shadow: 0 8px 40px rgba(0,0,0,0.6); overflow: hidden;
+    `;
+
+    const rows = previewItems.map((entry, idx) => {
+        const { item, result } = entry;
+        const tags = (result.tags || []).join(', ');
+        const aesthetic = typeof result.aesthetic === 'number' && result.aesthetic > 0
+            ? ` · ★${(result.aesthetic / 2).toFixed(1)}` : '';
+        const name = (item.name || 'item').replace(/</g, '&lt;');
+        return `
+            <div class="preview-row" data-idx="${idx}" style="border-bottom:1px solid var(--border-subtle);padding:8px 12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${name}</strong>
+                    <span style="color:var(--primary);font-size:11px;white-space:nowrap;">${(result.tags || []).length} tags${aesthetic}</span>
+                </div>
+                <input type="text" class="preview-tags" data-idx="${idx}" value="${tags.replace(/"/g, '&quot;')}"
+                       style="width:100%;margin-top:4px;background:var(--bg-app);color:var(--text-main);border:1px solid var(--border-subtle);border-radius:4px;padding:4px 6px;font-size:11px;">
+                <div style="display:flex;gap:6px;margin-top:4px;">
+                    <button class="preview-apply" data-idx="${idx}" style="flex:1;background:var(--primary);color:white;border:none;border-radius:4px;padding:3px;font-size:11px;cursor:pointer;">Apply</button>
+                    <button class="preview-skip" data-idx="${idx}" style="flex:1;background:var(--bg-hover);color:var(--text-muted);border:none;border-radius:4px;padding:3px;font-size:11px;cursor:pointer;">Skip</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    panel.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px;border-bottom:1px solid var(--border-subtle);">
+            <h3 style="margin:0;font-size:15px;">Review Tags (${previewItems.length})</h3>
+            <button id="previewClose" class="icon-btn" title="Close">×</button>
+        </div>
+        <div style="flex:1;overflow-y:auto;" id="previewRows">${rows}</div>
+        <div style="display:flex;gap:8px;padding:12px;border-top:1px solid var(--border-subtle);">
+            <button id="previewApplyAll" style="flex:1;background:var(--primary);color:white;border:none;border-radius:6px;padding:8px;font-weight:600;cursor:pointer;">Apply All</button>
+            <button id="previewDiscard" style="flex:1;background:var(--bg-hover);color:var(--danger);border:none;border-radius:6px;padding:8px;cursor:pointer;">Discard All</button>
+        </div>
+    `;
+    document.body.appendChild(panel);
+
+    // Capture edited tags as the user types
+    panel.querySelectorAll('.preview-tags').forEach(input => {
+        input.addEventListener('input', () => {
+            const idx = parseInt(input.dataset.idx, 10);
+            if (previewItems[idx]) previewItems[idx].editedTags = input.value;
+        });
+    });
+
+    const applyOne = async (idx) => {
+        const entry = previewItems[idx];
+        if (!entry) return;
+        // Parse edited tags back into a list if the user changed them
+        if (typeof entry.editedTags === 'string') {
+            const edited = entry.editedTags.split(/[,;]/).map(t => t.trim()).filter(Boolean);
+            entry.result = { ...entry.result, tags: edited };
+        }
+        try {
+            await applyResultToItem(entry.item, entry.result);
+            previewItems[idx] = null;
+            const row = panel.querySelector(`.preview-row[data-idx="${idx}"]`);
+            if (row) {
+                row.style.opacity = '0.4';
+                row.querySelectorAll('button,input').forEach(el => el.disabled = true);
+            }
+        } catch (e) {
+            toast(`Failed to apply: ${e.message}`, 'error');
+        }
+    };
+
+    panel.querySelectorAll('.preview-apply').forEach(btn => {
+        btn.addEventListener('click', () => applyOne(parseInt(btn.dataset.idx, 10)));
+    });
+    panel.querySelectorAll('.preview-skip').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.idx, 10);
+            previewItems[idx] = null;
+            const row = panel.querySelector(`.preview-row[data-idx="${idx}"]`);
+            if (row) {
+                row.style.opacity = '0.4';
+                row.querySelectorAll('button,input').forEach(el => el.disabled = true);
+            }
+        });
+    });
+
+    document.getElementById('previewApplyAll').addEventListener('click', async () => {
+        for (let idx = 0; idx < previewItems.length; idx++) {
+            if (previewItems[idx]) await applyOne(idx);
+        }
+        toast('All reviewed tags applied', 'success');
+        previewItems = [];
+        panel.remove();
+    });
+    document.getElementById('previewDiscard').addEventListener('click', () => {
+        previewItems = [];
+        panel.remove();
+        toast('Reviewed results discarded — nothing written', 'info');
+    });
+    document.getElementById('previewClose').addEventListener('click', () => {
+        // Closing with entries left keeps them pending; they re-open on next batch end.
+        // For simplicity, closing discards nothing but hides the panel.
+        panel.remove();
+    });
 }
 
 // Persistence functions for resume capability
@@ -1250,12 +1452,6 @@ async function checkForResume() {
     } catch (e) {
         console.warn('Failed to check for resume state:', e);
     }
-}
-
-async function resumeBatch(state) {
-    // This would need more implementation to fully restore Eagle items
-    // For now, just show a toast
-    toast(`Resuming batch: ${state.processedCount}/${state.totalItems} complete`, 'info');
 }
 
 // Configuration UI functions
@@ -1350,9 +1546,29 @@ function toggleSettingsPanel() {
                     Extract Color Palette
                 </label>
                 <label>
-                    <input type="checkbox" ${settings.verifyTags ? 'checked' : ''} 
+                    <input type="checkbox" ${settings.verifyTags ? 'checked' : ''}
                            onchange="updateSetting('verifyTags', this.checked)">
                     3-Layer Tag Verification
+                </label>
+                <label>
+                    <input type="checkbox" ${settings.aestheticScoring ? 'checked' : ''}
+                           onchange="updateSetting('aestheticScoring', this.checked)">
+                    CLIP Aesthetic Scoring (measured, not LLM guess)
+                </label>
+                <label>
+                    <input type="checkbox" ${settings.tagLearning ? 'checked' : ''}
+                           onchange="updateSetting('tagLearning', this.checked)">
+                    Tag Learning (reuse library vocabulary)
+                </label>
+                <label>
+                    <input type="checkbox" ${settings.enableRename ? 'checked' : ''}
+                           onchange="updateSetting('enableRename', this.checked)">
+                    Rename Files (use AI suggested names)
+                </label>
+                <label>
+                    <input type="checkbox" ${settings.enablePreview ? 'checked' : ''}
+                           onchange="updateSetting('enablePreview', this.checked)">
+                    Preview Mode (review tags before saving)
                 </label>
             </div>
             <div class="setting-group">
@@ -1566,7 +1782,10 @@ eagle.onPluginCreate(async (plugin) => {
 
         // Load settings from storage first
         await loadSettings();
-        
+
+        // Load learned tag vocabulary
+        await loadTagVocab();
+
         // Create settings UI
         createSettingsUI();
 

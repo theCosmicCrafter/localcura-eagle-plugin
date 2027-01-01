@@ -38,7 +38,7 @@
     },
     {
       "dependsOnRuleIds": [],
-      "instruction": "Describe palette/tonality. Key must be 'color and tone'. Include descriptors like 'warm monochrome', 'high-contrast neon'.",
+      "instruction": "Describe palette/tonality. Key must be 'color_and_tone'. Include descriptors like 'warm monochrome', 'high-contrast neon'.",
       "name": "Color and Tone",
       "tagsList": [
         "Vibrant", "Muted", "Monochrome", "Warm", "Cool",
@@ -69,7 +69,7 @@
     },
     {
       "dependsOnRuleIds": [],
-      "instruction": "Provide 2–4 photographers or visual artists whose style matches. Key 'similar artists'.",
+      "instruction": "Provide 2–4 photographers or visual artists whose style matches. Key 'similar_artists'.",
       "name": "Similar Artists",
       "tagsList": [],
       "tagsType": "example",

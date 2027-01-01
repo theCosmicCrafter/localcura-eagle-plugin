@@ -255,11 +255,19 @@ def load_json_template(path: Path) -> Dict[str, Any]:
 
 
 def render_prompt_from_template(
-    template: Dict[str, Any], rename_template: Optional[Dict[str, Any]] = None
+    template: Dict[str, Any],
+    rename_template: Optional[Dict[str, Any]] = None,
+    filename: Optional[str] = None,
 ) -> str:
+    global_instructions = template.get('globalInstructions', '').strip()
+    # The rename template's "<NAME>" placeholder must resolve to the actual
+    # original filename — the rename instructions (keep names/usernames from
+    # the original) are impossible to follow otherwise.
+    if filename:
+        global_instructions = global_instructions.replace("<NAME>", filename)
     lines = [
-        "You are an AI tagging assistant embedded inside Eagle MCP.",
-        f"GLOBAL INSTRUCTIONS: {template.get('globalInstructions', '').strip()}",
+        "You are an AI tagging assistant embedded inside the Eagle app.",
+        f"GLOBAL INSTRUCTIONS: {global_instructions}",
         "",
         "ANALYSIS RULES:",
     ]
@@ -277,6 +285,14 @@ def render_prompt_from_template(
     if rename_template:
         lines.append("")
         lines.append("RENAMING GUIDELINES:")
+        # The rename template's own globalInstructions carry the "<NAME>"
+        # placeholder — without merging them here the model never learns the
+        # original filename and cannot keep names/usernames as instructed.
+        rename_globals = (rename_template.get("globalInstructions") or "").strip()
+        if rename_globals:
+            if filename:
+                rename_globals = rename_globals.replace("<NAME>", filename)
+            lines.append(rename_globals)
         for rule in rename_template.get("rules", []):
             if rule.get("type") == "name":
                 lines.append(f"- {rule.get('instruction', '')}")
@@ -294,14 +310,25 @@ def render_prompt_from_template(
         "For example, output 'black collar' NOT 'Subject: black collar', and 'portrait' NOT 'Genre: portrait'."
     )
     lines.append("")
-    lines.append("EXAMPLE OUTPUT FORMAT (follow this exactly):")
-    lines.append('{"description": "A person in a leather jacket under neon lights.",')
-    lines.append(' "subjects": ["leather jacket", "neon lights", "urban street", "night portrait"],')
-    lines.append(' "genre": ["street photography", "portrait"],')
-    lines.append(' "lighting": ["neon", "low key", "artificial"],')
-    lines.append(' "color_and_tone": ["high contrast", "cool", "vibrant"],')
-    lines.append(' "time_or_season": ["night"],')
-    lines.append(' "similar_artists": ["Brandon Woelfel", "Neon Dreams"]}')
+    # The output contract is derived from THIS template's own rule keys. The
+    # old hardcoded example showed photography keys (lighting, color_and_tone)
+    # even for audio/text/video prompts — inviting the model to emit keys it
+    # was never asked for and drop the ones it was.
+    example_keys = []
+    for rule in template.get("rules", []):
+        m = re.search(r"[Kk]ey(?:\s+must be)?\s*'([^']+)'", rule.get("instruction", ""))
+        if m:
+            example_keys.append(m.group(1))
+    if any(r.get("type") == "description" for r in template.get("rules", [])):
+        example_keys.insert(0, "description")
+    if example_keys:
+        lines.append("")
+        parts = [
+            f'"{k}": "..."' if k == "description" else f'"{k}": ["..."]'
+            for k in dict.fromkeys(example_keys)
+        ]
+        lines.append("OUTPUT FORMAT — a single JSON object with exactly these keys:")
+        lines.append("{" + ", ".join(parts) + "}")
     return "\n".join(lines)
 
 
@@ -771,9 +798,13 @@ class OllamaClient:
             return {"error": str(e)}
 
     def analyze_image(
-        self, image: Image.Image, prompt: str, model: Optional[str] = None
+        self, image: Image.Image, prompt: str, model: Optional[str] = None,
+        filename: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.analyze_images([image], prompt, user_text="Analyze this image.", model=model)
+        user_text = "Analyze this image."
+        if filename:
+            user_text += f" The original filename is '{filename}' (without extension)."
+        return self.analyze_images([image], prompt, user_text=user_text, model=model)
 
     def analyze_images(
         self,
@@ -914,7 +945,7 @@ class LocalCuraApp:
                 "retryable": False,
             }
         
-        prompt = with_vocabulary(self._build_prompt(media_kind))
+        prompt = with_vocabulary(self._build_prompt(media_kind, filename))
 
         if media_kind == "image":
             try:
@@ -938,7 +969,7 @@ class LocalCuraApp:
                         except:
                             pass
                 
-                analysis = self.client.analyze_image(image, prompt, model=model_override)
+                analysis = self.client.analyze_image(image, prompt, model=model_override, filename=Path(filename).stem)
                 result = self._format_result(filename, analysis, media_kind)
 
                 # Measured CLIP aesthetic score overrides the LLM's invented one
@@ -1010,15 +1041,15 @@ class LocalCuraApp:
                     text_payload = extracted["text"][:MAX_TEXT_CHARS]
                     if len(extracted["text"]) > MAX_TEXT_CHARS:
                         text_payload += "\n\n[Truncated for analysis]"
-                    doc_prompt = with_vocabulary(self._build_prompt("text"))
+                    doc_prompt = with_vocabulary(self._build_prompt("text", filename))
                     analysis = self.client.analyze_text(text_payload, doc_prompt, model=model_override)
                     result = self._format_result(filename, analysis, media_kind)
                     result["extraction"] = "text"
                 elif extracted.get("first_page_image") is not None:
                     # Scanned/visual PDF: analyze a render of the first page
-                    doc_prompt = with_vocabulary(self._build_prompt("image"))
+                    doc_prompt = with_vocabulary(self._build_prompt("image", filename))
                     image = compress_image_if_needed(extracted["first_page_image"])
-                    analysis = self.client.analyze_image(image, doc_prompt, model=model_override)
+                    analysis = self.client.analyze_image(image, doc_prompt, model=model_override, filename=Path(filename).stem)
                     result = self._format_result(filename, analysis, media_kind)
                     result["extraction"] = "visual"
                 else:
@@ -1071,7 +1102,10 @@ class LocalCuraApp:
                     "from a single video. Analyze the video as a whole based on all frames."
                 )
                 analysis = self.client.analyze_images(
-                    frames, prompt, user_text=user_text, model=model_override
+                    frames,
+                    prompt,
+                    user_text=user_text + f" The original filename is '{Path(filename).stem}' (without extension).",
+                    model=model_override,
                 )
 
                 if "error" in analysis:
@@ -1084,7 +1118,7 @@ class LocalCuraApp:
                     all_analyses = []
                     for i, frame in enumerate(frames):
                         logger.info("Analyzing video frame %d/%d for %s", i+1, len(frames), filename)
-                        frame_analysis = self.client.analyze_image(frame, prompt, model=model_override)
+                        frame_analysis = self.client.analyze_image(frame, prompt, model=model_override, filename=Path(filename).stem)
                         all_analyses.append(frame_analysis)
                     analysis = self._merge_video_analyses(all_analyses)
 
@@ -1122,7 +1156,7 @@ class LocalCuraApp:
                             + signal_result["summary"]
                         )
 
-                prompt = with_vocabulary(self._build_prompt(media_kind))
+                prompt = with_vocabulary(self._build_prompt(media_kind, filename))
                 analysis = self.client.analyze_text(text_payload, prompt, model=model_override)
                 result = self._format_result(filename, analysis, media_kind)
                 result["audio_metadata"] = audio_info["metadata"]
@@ -1167,15 +1201,16 @@ class LocalCuraApp:
         except Exception as e:
             logger.warning("Aesthetic scoring skipped: %s", e)
 
-    def _build_prompt(self, media_kind: str) -> str:
+    def _build_prompt(self, media_kind: str, filename: Optional[str] = None) -> str:
+        stem = Path(filename).stem if filename else None
         if media_kind == "text":
-            return render_prompt_from_template(self.text_template)
+            return render_prompt_from_template(self.text_template, filename=stem)
         if media_kind == "audio":
-            return render_prompt_from_template(self.audio_template)
+            return render_prompt_from_template(self.audio_template, filename=stem)
         if media_kind == "video":
-            return render_prompt_from_template(self.video_template, self.rename_template)
+            return render_prompt_from_template(self.video_template, self.rename_template, filename=stem)
         return render_prompt_from_template(
-            self.photography_template, self.rename_template
+            self.photography_template, self.rename_template, filename=stem
         )
 
     def _merge_video_analyses(self, analyses: List[Dict[str, Any]]) -> Dict[str, Any]:

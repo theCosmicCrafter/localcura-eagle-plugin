@@ -525,6 +525,31 @@ class TestSanitizeTags:
         assert lc.sanitize_tags(["portrait", "neon lights", "3d"]) == ["portrait", "neon lights", "3d"]
 
 
+class TestPromptSpec:
+    def test_output_contract_matches_media_type(self):
+        """Audio prompts must not carry photography keys in the output contract."""
+        cfg = lc.Config()
+        audio_prompt = lc.render_prompt_from_template(lc.load_json_template(cfg.audio_template_path))
+        assert "instrumentation" in audio_prompt
+        fmt_lines = [l for l in audio_prompt.splitlines() if l.startswith("{")]
+        assert fmt_lines, "no output contract line"
+        assert "color_and_tone" not in fmt_lines[0]
+        assert "lighting" not in fmt_lines[0]
+
+    def test_name_placeholder_substituted_in_rename_flow(self):
+        app = lc.LocalCuraApp()
+        prompt = app._build_prompt("image", "photo by @someuser final.jpg")
+        assert "<NAME>" not in prompt
+        assert "photo by @someuser final" in prompt
+
+    def test_keys_consistent_between_instructions_and_contract(self):
+        """Underscored keys everywhere — no spaced/underscored contradiction."""
+        cfg = lc.Config()
+        prompt = lc.render_prompt_from_template(lc.load_json_template(cfg.photography_template_path))
+        assert "color_and_tone" in prompt
+        assert "'color and tone'" not in prompt
+
+
 # --------------------------------------------------------------- regression
 
 class TestRegressions:

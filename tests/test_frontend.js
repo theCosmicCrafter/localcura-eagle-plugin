@@ -176,6 +176,26 @@ vm.runInContext(src, sandbox, { filename: 'script.js' });
     check('preview OFF: writes immediately', savedItems.length === savesBefore + 1);
     check('preview OFF: nothing stashed', vm.runInContext('previewItems.length', sandbox) === 0);
 
+    // star rating spec: manual ratings preserved, banded mapping
+    const it5 = fakeItem('manual_rated');
+    it5.star = 4;  // user manually rated
+    await applyResultToItem(it5, { tags: [], aesthetic: 9.5, media_kind: 'image' });
+    check('manual rating never overwritten by default', it5.star === 4, 'star=' + it5.star);
+
+    vm.runInContext('settings.overwriteRatings = true', sandbox);
+    const it6 = fakeItem('overwrite_test');
+    it6.star = 4;
+    await applyResultToItem(it6, { tags: [], aesthetic: 9.5, media_kind: 'image' });
+    check('overwrite opt-in replaces rating', it6.star === 5, 'star=' + it6.star);
+    vm.runInContext('settings.overwriteRatings = false', sandbox);
+
+    const a2s = vm.runInContext('aestheticToStars', sandbox);
+    check('band mapping: 3.5->1', a2s(3.5) === 1);
+    check('band mapping: 5.2->3', a2s(5.2) === 3);
+    check('band mapping: 5.79->4', a2s(5.79) === 4);
+    check('band mapping: 7.0->5', a2s(7.0) === 5);
+    check('band mapping: 0/NaN->0 unrated', a2s(0) === 0);
+
     // cleanTags prefix stripping still works (regression)
     const cleanTags = vm.runInContext('cleanTags', sandbox);
     const cleaned = cleanTags(['Subject: portrait', 'Color/Tone: vibrant', 'Genre/Lighting: neon glow', 'plain']);

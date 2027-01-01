@@ -198,6 +198,7 @@ const DEFAULT_SETTINGS = {
     enableRename: false,
     enablePreview: false,
     aestheticScoring: true,
+    overwriteRatings: false,
     tagLearning: true,
 };
 
@@ -745,22 +746,48 @@ function sanitizeFileName(name) {
 
 // Consolidated writer: merges tags, sets rating/annotation, optional rename.
 // Returns the final tag list written to the item.
+// Banded mapping from the LAION-scale aesthetic score to Eagle's 1-5 stars.
+// Real photos cluster around 5.0-5.8 on this predictor; equal-width bands
+// across the meaningful range keep the full star scale in use. 0 means
+// unrated in Eagle, so a scored item always lands on 1-5.
+function aestheticToStars(score) {
+    if (!(score > 0)) return 0;
+    if (score < 4.0) return 1;
+    if (score < 4.8) return 2;
+    if (score < 5.6) return 3;
+    if (score < 6.4) return 4;
+    return 5;
+}
+
 async function applyResultToItem(item, result) {
     const rawNewTags = result.tags || [];
     const cleanExisting = cleanTags(item.tags || []);
     const cleanNew = cleanTags(rawNewTags);
     const finalTags = [...new Set([...cleanExisting, ...cleanNew])];
 
-    // Rating: map backend aesthetic (0-10) to Eagle stars (1-5) only when a score is present
-    let rating = typeof item.star === 'number' ? item.star : 0;
+    // Rating: map the measured aesthetic score to Eagle stars (int 0-5).
+    // Two spec constraints drive this:
+    //  - a manually assigned rating is user data: never overwrite it unless
+    //    the overwrite setting is explicitly enabled
+    //  - the LAION predictor output is compressed (real photos cluster
+    //    ~4.5-6.5), so a naive score/2 mapping squeezes every photo into
+    //    2-3 stars and wastes Eagle's 1-5 range. Banded mapping instead.
     const kind = result.media_kind || result.type;
-    if (kind !== 'audio' && typeof result.aesthetic === 'number' && result.aesthetic > 0) {
-        rating = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
+    const existingStars = typeof item.star === 'number' ? item.star : 0;
+    const alreadyRated = existingStars > 0;
+    let rating = existingStars;
+    if (
+        kind !== 'audio'
+        && typeof result.aesthetic === 'number'
+        && result.aesthetic > 0
+        && (!alreadyRated || settings.overwriteRatings)
+    ) {
+        rating = aestheticToStars(result.aesthetic);
     }
 
     item.tags = finalTags;
-    if (rating > 0) {
-        item.star = Math.max(1, Math.min(5, Math.floor(rating)));
+    if (rating > 0 && rating !== existingStars) {
+        item.star = rating;
     }
     const annotation = extractAnnotation(result);
     if (annotation) {
@@ -1559,6 +1586,11 @@ function toggleSettingsPanel() {
                     <input type="checkbox" ${settings.aestheticScoring ? 'checked' : ''}
                            onchange="updateSetting('aestheticScoring', this.checked)">
                     CLIP Aesthetic Scoring (measured, not LLM guess)
+                </label>
+                <label>
+                    <input type="checkbox" ${settings.overwriteRatings ? 'checked' : ''}
+                           onchange="updateSetting('overwriteRatings', this.checked)">
+                    Overwrite Existing Ratings (off: only rate unrated items)
                 </label>
                 <label>
                     <input type="checkbox" ${settings.tagLearning ? 'checked' : ''}

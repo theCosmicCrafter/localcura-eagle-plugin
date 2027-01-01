@@ -63,7 +63,7 @@
       "name": "Similar Artists",
       "type": "tags",
       "tagsType": "example",
-      "instruction": "Provide 2–4 artists/producers/podcasts with comparable style. Key 'similar artists'."
+      "instruction": "Provide 2–4 artists/producers/podcasts with comparable style. Key 'similar_artists'."
     }
   ],
   "skipRule": {

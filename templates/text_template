@@ -45,7 +45,7 @@
       "name": "Similar Authors",
       "type": "tags",
       "tagsType": "example",
-      "instruction": "Provide 2–4 writers or publications with comparable tone or subject matter. Key 'similar authors'."
+      "instruction": "Provide 2–4 writers or publications with comparable tone or subject matter. Key 'similar_authors'."
     }
   ],
   "skipRule": {

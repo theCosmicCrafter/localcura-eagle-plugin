@@ -1,4 +1,3 @@
-
 // Check if Eagle API is available
 if (typeof eagle === 'undefined') {
     console.error('Eagle API not available. This plugin must run inside Eagle.');
@@ -101,7 +100,7 @@ async function fetchModels() {
     }
 }
 
-function ensurePaths() {ensurePaths
+function ensurePaths() {
     if (!PROJECT_ROOT) {
         PROJECT_ROOT = detectProjectRoot();
     }
@@ -300,7 +299,12 @@ function cleanTags(tags) {
     const out = [];
     for (const raw of tags) {
         if (!raw) continue;
-        const text = String(raw).trim();
+        let text = String(raw).trim();
+        if (!text) continue;
+
+        // Strip category prefixes (including slash-containing ones like "Color/Tone:" and "Time/Season:") before splitting
+        const prefixRegex = /^(Subject|Genre|Lighting|Color\/Tone|Time\/Season|Similar Artist|Cinematography|Production|Mood|Instrumentation|Structure|Topic|Tone|Intent|Entity|subjects|genre|lighting|color_and_tone|time_or_season)\s*[:\-]\s*/i;
+        text = text.replace(prefixRegex, '').trim();
         if (!text) continue;
 
         // Split simple comma/semicolon/slash lists
@@ -308,12 +312,8 @@ function cleanTags(tags) {
         if (parts.length === 0) parts = [text];
 
         for (const part of parts) {
-            // Strip prefix patterns like "Subject: ", "Genre: "
-            let cleaned = part;
-            const prefixMatch = cleaned.match(/^(Subject|Genre|Lighting|Color/Tone|Time/Season|Similar Artist|Cinematography|Production|Mood|Instrumentation|Structure|Topic|Tone|Intent|Entity|subjects|genre|lighting|color_and_tone|time_or_season)\s*[:\-]\s*/i);
-            if (prefixMatch) {
-                cleaned = cleaned.slice(prefixMatch[0].length).trim();
-            }
+            // Strip any nested prefix patterns on split parts
+            let cleaned = part.replace(prefixRegex, '').trim();
             if (!cleaned) continue;
             const lower = cleaned.toLowerCase();
             if (TAG_STOPWORDS.has(lower)) continue;
@@ -429,13 +429,10 @@ async function startServer() {
 
         const args = ["-m", "uvicorn", "backend.localcura:app", "--host", "0.0.0.0", "--port", "8005"];
 
-        // Pass library path if found
+        const env = { ...process.env };
         if (libPath) {
-            const env = { ...process.env };
-            env['EAGLE_LIBRARY_PATH'] = libPath;
+            env.EAGLE_LIBRARY_PATH = libPath;
         }
-
-        const env = { ...process.env, EAGLE_LIBRARY_PATH: libPath };
         if (API_TOKEN) {
             env.COSMICTAGGER_API_KEY = API_TOKEN;
         }
@@ -506,9 +503,13 @@ function setStatus(online) {
     backendOnline = online;
 
     if (online) {
+        const wasOffline = serverState !== 'running';
         serverState = 'running';
         statusBadge.classList.add('online');
         statusText.textContent = "Online";
+        if (wasOffline && availableModels.length === 0) {
+            fetchModels();
+        }
 
         if (!serverProcess) {
             serverToggle.textContent = "Server Running (External)";
@@ -656,6 +657,28 @@ function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function getBackendOptions() {
+    return {
+        model: settings.selectedModel || '',
+        extract_metadata: Boolean(settings.extractMetadata),
+        extract_colors: Boolean(settings.extractColors),
+        verify_tags: Boolean(settings.verifyTags),
+        max_tags: Number(settings.maxTags) || 30,
+        enable_compression: Boolean(settings.enableCompression),
+    };
+}
+
+function extractAnnotation(result) {
+    if (!result) return '';
+    return (
+        result.description ||
+        result.analysis?.description ||
+        result.analysis?.synopsis ||
+        result.analysis?.summary ||
+        ''
+    );
+}
+
 // Process a single item with retry logic and response time tracking
 async function processSingleItem(item, abortController, attempt = 1) {
     console.log(`[Single] Processing item: ${item.name} (attempt ${attempt})`);
@@ -682,6 +705,7 @@ async function processSingleItem(item, abortController, attempt = 1) {
         // 3. Upload
         const formData = new FormData();
         formData.append('file', blob, item.name + "." + item.ext);
+        formData.append('options', JSON.stringify(getBackendOptions()));
 
         const res = await apiFetch(`${API_URL}/process`, {
             method: 'POST',
@@ -705,19 +729,21 @@ async function processSingleItem(item, abortController, attempt = 1) {
         const cleanNew = cleanTags(rawNewTags);
         const finalTags = [...new Set([...cleanExisting, ...cleanNew])];
 
-        // Rating: map backend aesthetic (0-10) to Eagle stars (1-5)
+        // Rating: map backend aesthetic (0-10) to Eagle stars (1-5) only when a score is present
         let rating = typeof item.star === 'number' ? item.star : 0;
-        if (result.type !== 'audio' && typeof result.aesthetic === 'number') {
-            const score = result.aesthetic;
-            rating = Math.max(1, Math.min(5, Math.round(score / 2)));
+        const kind = result.media_kind || result.type;
+        if (kind !== 'audio' && typeof result.aesthetic === 'number' && result.aesthetic > 0) {
+            rating = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
         }
-        rating = Math.max(1, Math.min(5, Math.floor(rating)));
 
         // Save changes
         item.tags = finalTags;
-        item.star = rating;
-        if (result.analysis && result.analysis.summary) {
-            item.annotation = result.analysis.summary;
+        if (rating > 0) {
+            item.star = Math.max(1, Math.min(5, Math.floor(rating)));
+        }
+        const annotation = extractAnnotation(result);
+        if (annotation) {
+            item.annotation = annotation;
         }
 
         await item.save();
@@ -788,7 +814,7 @@ async function processBatchChunk(items, abortController) {
         const res = await apiFetch(`${API_URL}/process/batch/paths`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ paths }),
+            body: JSON.stringify({ paths, options: getBackendOptions() }),
             signal: abortController.signal
         });
 
@@ -821,18 +847,19 @@ async function processBatchChunk(items, abortController) {
                 const cleanNew = cleanTags(rawNewTags);
                 const finalTags = [...new Set([...cleanExisting, ...cleanNew])];
 
-                // Rating: map backend aesthetic (0-10) to Eagle stars (1-5)
+                // Rating: map backend aesthetic (0-10) to Eagle stars (1-5) only when a score is present
                 let rating = typeof item.star === 'number' ? item.star : 0;
-                if (result.media_kind !== 'audio' && typeof result.aesthetic === 'number') {
-                    const score = result.aesthetic;
-                    rating = Math.max(1, Math.min(5, Math.round(score / 2)));
+                if (result.media_kind !== 'audio' && typeof result.aesthetic === 'number' && result.aesthetic > 0) {
+                    rating = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
                 }
-                rating = Math.max(1, Math.min(5, Math.floor(rating)));
 
                 item.tags = finalTags;
-                item.star = rating;
-                if (result.analysis && result.analysis.summary) {
-                    item.annotation = result.analysis.summary;
+                if (rating > 0) {
+                    item.star = Math.max(1, Math.min(5, Math.floor(rating)));
+                }
+                const annotation = extractAnnotation(result);
+                if (annotation) {
+                    item.annotation = annotation;
                 }
                 await item.save();
                 updateQueueItem(item.id, 'success');
@@ -861,10 +888,13 @@ async function processBatchChunk(items, abortController) {
             }
         }
 
-        // Build return results for propagation
+        // Build return results preserving backend metadata, palette, and aesthetic score
         const propagationResults = [];
-        for (const item of items) {
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            const backendRes = backendResults[i] || {};
             propagationResults.push({
+                ...backendRes,
                 id: item.id,
                 tags: item.tags,
                 star: item.star,
@@ -934,7 +964,11 @@ async function groupSimilarItems(items) {
             used.add(repItem.id);
             skipMap[repItem.id] = indices.slice(1).map(idx => {
                 const dup = imageItems[idx];
-                return dup ? dup.id : null;
+                if (dup) {
+                    used.add(dup.id);
+                    return dup.id;
+                }
+                return null;
             }).filter(Boolean);
         }
         
@@ -974,14 +1008,18 @@ async function propagateTags(repItem, dupIds, resultsMap) {
             const cleanNew = cleanTags(rawNewTags);
             dupItem.tags = [...new Set([...cleanExisting, ...cleanNew])];
             
-            if (result.aesthetic !== undefined) {
+            if (typeof result.aesthetic === 'number' && result.aesthetic > 0) {
                 dupItem.star = Math.max(1, Math.min(5, Math.round(result.aesthetic / 2)));
             }
-            if (result.analysis && result.analysis.summary) {
-                dupItem.annotation = result.analysis.summary;
+            const annotation = extractAnnotation(result);
+            if (annotation) {
+                dupItem.annotation = annotation;
             }
             await dupItem.save();
             updateQueueItem(dupId, 'success');
+            processedCount++;
+            processedCountEl.textContent = processedCount;
+            queueProgress.textContent = `${processedCount}/${totalItems}`;
         } catch (e) {
             console.warn(`Failed to propagate tags to ${dupId}:`, e);
         }
@@ -1014,29 +1052,42 @@ async function processImages() {
     processedCountEl.textContent = "0";
 
     // Populate Queue with Pending items
-    items.forEach(item => createQueueItem(item));
-    
+    const allItems = items;
+    allItems.forEach(item => createQueueItem(item));
+
+    // Group visually similar images so duplicates receive propagated tags
+    let workItems = allItems;
+    let skipMap = {};
+    if (backendOnline && settings.enableSimilarityGrouping) {
+        const grouped = await groupSimilarItems(allItems);
+        workItems = grouped.representatives || allItems;
+        skipMap = grouped.skipMap || {};
+    }
+
     const processedIds = [];
     // Save batch state for resume capability
     if (settings.enableResume) {
-        saveBatchState(items, processedIds);
+        saveBatchState(allItems, processedIds);
     }
 
     const chunkSize = CHUNK_SIZE();
-    const totalChunks = Math.ceil(items.length / chunkSize);
+    const totalChunks = Math.ceil(workItems.length / chunkSize);
     const resultsMap = {}; // repId -> result, for propagation
-    toast(`Starting batch analysis for ${items.length} items in ${totalChunks} chunks (size: ${chunkSize})...`, "info");
+    toast(`Starting batch analysis for ${workItems.length} items in ${totalChunks} chunks (size: ${chunkSize})...`, "info");
 
+    let aborted = false;
+    try {
     // Process in chunks
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
         if (abortController.signal.aborted) {
+            aborted = true;
             toast("Batch processing stopped by user.", "warn");
             break;
         }
 
         const start = chunkIndex * chunkSize;
-        const end = Math.min(start + chunkSize, items.length);
-        const chunk = items.slice(start, end);
+        const end = Math.min(start + chunkSize, workItems.length);
+        const chunk = workItems.slice(start, end);
         
         // Get fresh config (adaptive chunking may have changed it)
         const currentChunkSize = CHUNK_SIZE();
@@ -1055,7 +1106,7 @@ async function processImages() {
                 // Save progress for resume
                 if (settings.enableResume && batchResult.success) {
                     chunk.forEach(item => processedIds.push(item.id));
-                    saveBatchState(items, processedIds);
+                    saveBatchState(allItems, processedIds);
                 }
                 // Store results for duplicate propagation (map by item id)
                 if (batchResult.success && batchResult.results) {
@@ -1080,11 +1131,14 @@ async function processImages() {
                 }
 
                 const result = await processSingleItem(chunk[i], abortController);
+                if (result.success && result.result) {
+                    resultsMap[chunk[i].id] = result.result;
+                }
                 
                 // Save progress for resume
                 if (settings.enableResume && result.success) {
                     processedIds.push(chunk[i].id);
-                    saveBatchState(items, processedIds);
+                    saveBatchState(allItems, processedIds);
                 }
 
                 // Small delay between items within a chunk (except the last one)
@@ -1100,28 +1154,33 @@ async function processImages() {
             await delay(chunkDelay);
         }
     }
-
-    finishProcessing(skipMap, resultsMap);
+    } finally {
+        await finishProcessing(allItems, skipMap, resultsMap, aborted);
+    }
 }
 
-function finishProcessing(skipMap, resultsMap) {
+async function finishProcessing(allItems, skipMap, resultsMap, aborted = false) {
     console.log('[Finish] Batch complete. skipMap:', skipMap ? Object.keys(skipMap).length : 0, 'resultsMap:', resultsMap ? Object.keys(resultsMap).length : 0);
     
     // Propagate tags from representatives to duplicates
-    if (skipMap && Object.keys(skipMap).length > 0 && resultsMap) {
+    if (!aborted && skipMap && Object.keys(skipMap).length > 0 && resultsMap) {
         for (const [repId, dupIds] of Object.entries(skipMap)) {
             try {
-                const repItem = items.find(i => i.id === repId);
-                if (repItem) propagateTags(repItem, dupIds, resultsMap);
+                const repItem = allItems.find(i => i.id === repId);
+                if (repItem) await propagateTags(repItem, dupIds, resultsMap);
             } catch (e) {
                 console.warn('Propagation failed:', e);
             }
         }
     }
+
+    if (!aborted && settings.enableResume) {
+        await clearBatchState();
+    }
     
     isProcessing = false;
     abortController = null;
-    lastActivity.textContent = "Batch Complete";
+    lastActivity.textContent = aborted ? "Batch Stopped" : "Batch Complete";
     updateUIState();
 
     // Clean up memory (object URLs)
@@ -1176,14 +1235,17 @@ async function checkForResume() {
     
     try {
         const state = await loadBatchState();
-        if (state && state.processedCount < state.totalItems) {
+        const doneCount = Array.isArray(state?.processedIds)
+            ? state.processedIds.length
+            : (state?.processedCount || 0);
+        if (state && state.totalItems > 0 && doneCount < state.totalItems) {
             const timeSince = Date.now() - state.timestamp;
             const timeSinceStr = timeSince < 60000 ? 'just now' : 
                                 timeSince < 3600000 ? `${Math.floor(timeSince / 60000)}m ago` :
                                 `${Math.floor(timeSince / 3600000)}h ago`;
             
             // Use toast instead of confirm for Eagle plugin environment
-            toast(`Found incomplete batch from ${timeSinceStr} (${state.processedCount}/${state.totalItems} items). Select items and click Start to resume.`, 'info');
+            toast(`Found incomplete batch from ${timeSinceStr} (${doneCount}/${state.totalItems} items). Select items and click Start to resume.`, 'info');
         }
     } catch (e) {
         console.warn('Failed to check for resume state:', e);
@@ -1433,14 +1495,14 @@ function showResultPanel(item, result) {
     
     let metaHtml = '';
     if (metadata.ai_generated) {
-        metaHtml = `<div style="color:var(--accent);margin-top:4px;">AI Generated (${metadata.generator || 'unknown'})</div>`;
+        metaHtml = `<div style="color:var(--primary);margin-top:4px;">AI Generated (${metadata.generator || 'unknown'})</div>`;
         if (metadata.seed) metaHtml += `<div style="color:var(--text-muted);">Seed: ${metadata.seed}</div>`;
     }
     
     panel.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong>${item.name}</strong>
-            <span style="color:var(--accent);">${stars} ${aesthetic > 0 ? aesthetic.toFixed(1) : ''}</span>
+            <span style="color:var(--primary);">${stars} ${aesthetic > 0 ? aesthetic.toFixed(1) : ''}</span>
         </div>
         <div style="margin-top:4px;color:var(--text-main);">${tags.slice(0, 15).join(', ')}${tags.length > 15 ? '...' : ''}</div>
         ${colorsHtml}
@@ -1502,20 +1564,17 @@ eagle.onPluginCreate(async (plugin) => {
         // Kill any orphaned server process from previous session
         killOrphanPid();
 
-        // Fetch available Ollama models
-        await fetchModels();
-        
-        // Load settings from storage
+        // Load settings from storage first
         await loadSettings();
         
         // Create settings UI
         createSettingsUI();
 
-        // First, see if a backend is already running
+        // Check if a backend is already running before fetching models
         await checkBackend();
-
-        // If nothing is online yet and auto-start is enabled, start the backend
-        if (!backendOnline && !serverProcess && settings.autoStartServer) {
+        if (backendOnline) {
+            await fetchModels();
+        } else if (!serverProcess && settings.autoStartServer) {
             startServer();
         }
         

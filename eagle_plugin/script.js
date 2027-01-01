@@ -676,6 +676,12 @@ function checkServerIdentity(identity) {
     }
 }
 
+// Show the empty-state guidance only when the queue has no items.
+function syncQueueEmpty() {
+    const empty = document.getElementById('queueEmpty');
+    if (empty) empty.style.display = queueGrid.children.length === 0 ? 'flex' : 'none';
+}
+
 function createQueueItem(item) {
     const div = document.createElement('div');
     div.className = 'queue-item pending';
@@ -1232,6 +1238,7 @@ async function processImages() {
     // Setup Queue UI
     queueSection.style.display = 'flex';
     queueGrid.innerHTML = '';
+    syncQueueEmpty();
     queueProgress.textContent = `0/${totalItems}`;
     processedCountEl.textContent = "0";
 
@@ -1730,17 +1737,22 @@ function toggleSettingsPanel() {
     style.textContent = `
         .settings-panel {
             position: fixed;
-            top: 60px;
+            top: 54px;
             right: 10px;
-            width: min(300px, calc(100vw - 20px));
-            max-height: calc(100vh - 80px);
+            width: min(310px, calc(100vw - 20px));
+            max-height: calc(100vh - 72px);
             overflow-y: auto;
-            background: var(--bg-card);
-            border: 1px solid var(--border-subtle);
+            background: var(--bg-elevated, #141417);
+            border: 1px solid var(--border-strong, #3a3a44);
             border-radius: var(--radius-lg);
             padding: 16px;
             z-index: 1000;
-            box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+            box-shadow: 0 12px 40px rgba(0,0,0,0.65);
+            animation: settingsIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        @keyframes settingsIn {
+            from { opacity: 0; transform: translateY(-6px); }
+            to { opacity: 1; transform: translateY(0); }
         }
         .settings-header {
             display: flex;
@@ -1755,35 +1767,148 @@ function toggleSettingsPanel() {
             font-size: 16px;
         }
         .setting-group {
-            margin-bottom: 16px;
+            margin-bottom: 18px;
         }
         .setting-group h4 {
-            margin: 0 0 8px 0;
-            font-size: 12px;
+            margin: 0 0 10px 0;
+            font-size: 11px;
+            font-weight: 600;
             text-transform: uppercase;
-            color: var(--text-muted);
+            letter-spacing: 0.07em;
+            color: var(--text-dim, #63636d);
         }
         .setting-group label {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            margin: 9px 0;
+            font-size: 12.5px;
+            line-height: 1.4;
+            color: var(--text-main, #f4f4f5);
+            cursor: pointer;
+        }
+        .setting-group label:has(input[type="range"]),
+        .setting-group label:has(input[type="text"]),
+        .setting-group label:has(select) {
             display: block;
-            margin: 8px 0;
-            font-size: 13px;
+        }
+        .setting-group input[type="range"],
+        .setting-group select,
+        .setting-group input[type="text"] {
+            display: block;
+        }
+        .setting-group input[type="checkbox"] {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 30px;
+            height: 17px;
+            min-width: 30px;
+            border-radius: 999px;
+            background: var(--border-strong, #3a3a44);
+            position: relative;
+            cursor: pointer;
+            transition: background 0.2s;
+            margin: 1px 0 0;
+        }
+        .setting-group input[type="checkbox"]:checked {
+            background: var(--primary, #8b5cf6);
+        }
+        .setting-group input[type="checkbox"]::after {
+            content: '';
+            position: absolute;
+            top: 2px;
+            left: 2px;
+            width: 13px;
+            height: 13px;
+            border-radius: 50%;
+            background: #fff;
+            transition: transform 0.2s;
+        }
+        .setting-group input[type="checkbox"]:checked::after {
+            transform: translateX(13px);
         }
         .setting-group input[type="range"] {
+            -webkit-appearance: none;
+            appearance: none;
             width: 100%;
+            height: 4px;
+            border-radius: 2px;
+            background: var(--border-strong, #3a3a44);
+            outline: none;
+            margin-top: 6px;
+        }
+        .setting-group input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: var(--primary, #8b5cf6);
+            cursor: pointer;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+        }
+        .setting-group select,
+        .setting-group input[type="text"] {
+            width: 100%;
+            background: var(--bg-app, #0c0c0e);
+            color: var(--text-main, #f4f4f5);
+            border: 1px solid var(--border-subtle, #26262c);
+            border-radius: 6px;
+            padding: 6px 8px;
+            font-family: inherit;
+            font-size: 12.5px;
             margin-top: 4px;
+        }
+        .setting-group select:focus,
+        .setting-group input[type="text"]:focus {
+            outline: none;
+            border-color: var(--primary, #8b5cf6);
+        }
+        .setting-group button {
+            width: 100%;
+            padding: 7px;
+            margin-top: 6px;
+            background: var(--bg-hover, #24242b);
+            color: var(--text-main, #f4f4f5);
+            border: 1px solid var(--border-subtle, #26262c);
+            border-radius: 6px;
+            font-family: inherit;
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.15s;
+        }
+        .setting-group button:hover {
+            border-color: var(--primary, #8b5cf6);
         }
         .setting-actions {
             display: flex;
             gap: 8px;
+            margin-top: 18px;
         }
         .setting-actions button {
             flex: 1;
-            padding: 8px;
+            padding: 9px;
             background: var(--primary);
             color: white;
             border: none;
             border-radius: var(--radius-md);
+            font-family: inherit;
+            font-size: 12.5px;
+            font-weight: 600;
             cursor: pointer;
+            transition: all 0.15s;
+        }
+        .setting-actions button:hover {
+            background: var(--primary-hover, #7c3aed);
+        }
+        .setting-actions button:last-child {
+            background: transparent;
+            color: var(--text-muted, #a1a1aa);
+            border: 1px solid var(--border-subtle, #26262c);
+        }
+        .setting-actions button:last-child:hover {
+            color: var(--text-main, #f4f4f5);
+            border-color: var(--border-strong, #3a3a44);
         }
     `;
     document.head.appendChild(style);
@@ -1917,6 +2042,7 @@ eagle.onPluginCreate(async (plugin) => {
         // Periodic health + selection checks
         setInterval(checkBackend, 2000);
         setInterval(updateUIState, 1000);
+        syncQueueEmpty();
         updateUIState();
     } catch (e) {
         console.error("Plugin initialization failed:", e);

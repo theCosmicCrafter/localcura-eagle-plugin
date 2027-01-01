@@ -162,6 +162,29 @@ class AestheticScorer:
                 logger.warning("Aesthetic scoring failed: %s", e)
                 return None
 
+    def embed_batch(self, images: List) -> Optional[list]:
+        """Unit-normalized CLIP embeddings for a batch of PIL images.
+
+        Same extraction the scorer performs — reused for semantic
+        similarity so near-duplicate detection rides for free.
+        Returns None when unavailable.
+        """
+        if not images:
+            return []
+        with self._lock:
+            if not self._load():
+                return None
+            try:
+                tensors = [self._preprocess(img.convert("RGB")) for img in images]
+                batch = torch.stack(tensors).to(self._device)
+                with torch.no_grad():
+                    features = self._model.encode_image(batch)
+                    features = features / features.norm(dim=-1, keepdim=True)
+                return features.cpu().tolist()
+            except Exception as e:
+                logger.warning("CLIP embedding failed: %s", e)
+                return None
+
     def score(self, image) -> Optional[float]:
         """Score a single PIL image (1-10). None when unavailable."""
         scores = self.score_batch([image])

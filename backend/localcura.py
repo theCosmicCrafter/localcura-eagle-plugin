@@ -1669,6 +1669,40 @@ def _build_group_response(hashes: List[Dict[str, Any]], threshold: int, total: i
     }
 
 
+
+def _group_embeddings(entries: List[Dict[str, Any]], cosine_threshold: float) -> List[Dict[str, Any]]:
+    """Group entries by CLIP-embedding cosine similarity.
+
+    Entries carry unit-normalized embeddings; semantic near-duplicates
+    (same scene, different crop/grade/compression) cluster far better
+    than pixel-hash comparison. Entries with embedding=None are skipped.
+    """
+    groups = []
+    used = set()
+
+    def _cos(a, b):
+        return sum(x * y for x, y in zip(a, b))  # unit-normalized: dot == cosine
+
+    for i, e1 in enumerate(entries):
+        if i in used or e1.get("embedding") is None:
+            continue
+        group = [i]
+        used.add(i)
+        for j, e2 in enumerate(entries[i + 1:], start=i + 1):
+            if j in used or e2.get("embedding") is None:
+                continue
+            if _cos(e1["embedding"], e2["embedding"]) >= cosine_threshold:
+                group.append(j)
+                used.add(j)
+        if len(group) > 1:
+            groups.append({
+                "indices": group,
+                "filenames": [entries[idx]["filename"] for idx in group],
+                "representative": group[0],
+            })
+    return groups
+
+
 @app.post("/similarity/group/paths")
 async def group_similar_images_by_paths(payload: Dict[str, Any]):
     """
@@ -1679,21 +1713,65 @@ async def group_similar_images_by_paths(payload: Dict[str, Any]):
     """
     paths = payload.get("paths", [])
     threshold = int(payload.get("threshold", 8) or 8)
+    cosine_threshold = float(payload.get("cosine_threshold", 0.92) or 0.92)
 
-    hashes = []
+    images = []
+    entries = []
     for p in paths:
         filename = Path(p).name
         try:
             image = Image.open(p).convert("RGB")
-            img_hash = compute_perceptual_hash(image)
+            images.append(image)
+            entries.append({"filename": filename, "image": image})
+        except Exception as e:
+            logger.error("Failed to load %s: %s", p, e)
+            images.append(None)
+            entries.append({"filename": filename, "image": None, "error": str(e)})
+
+    # Preferred path: CLIP embeddings (semantic near-duplicates). Only when
+    # the scorer is loaded; otherwise fall back to aHash pixel comparison.
+    embeddings = None
+    if get_scorer is not None:
+        try:
+            scorer = get_scorer()
+            valid = [e["image"] for e in entries if e["image"] is not None]
+            if valid:
+                emb_list = scorer.embed_batch(valid)
+                if emb_list is not None:
+                    embeddings = {}
+                    it = iter(emb_list)
+                    for idx, e in enumerate(entries):
+                        if e["image"] is not None:
+                            embeddings[idx] = next(it)
+        except Exception as e:
+            logger.warning("Embedding similarity unavailable, using aHash: %s", e)
+
+    if embeddings:
+        for idx, e in enumerate(entries):
+            e["embedding"] = embeddings.get(idx)
+            e.pop("image", None)
+        groups = _group_embeddings(entries, cosine_threshold)
+        return {
+            "groups": groups,
+            "threshold": cosine_threshold,
+            "method": "clip-embedding",
+            "total_processed": len(paths),
+            "similar_groups_found": len(groups),
+            "potential_savings": sum(len(g["indices"]) - 1 for g in groups),
+        }
+
+    hashes = []
+    for e in entries:
+        img = e.pop("image", None)
+        if img is not None:
+            img_hash = compute_perceptual_hash(img)
             hashes.append({
-                "filename": filename,
+                "filename": e["filename"],
                 "hash": img_hash,
                 "hash_hex": f"{img_hash:016x}"
             })
-        except Exception as e:
-            logger.error("Failed to hash %s: %s", p, e)
-            hashes.append({"filename": filename, "hash": None, "error": str(e)})
+        else:
+            hashes.append({"filename": e["filename"], "hash": None, "error": e.get("error")})
 
     return _build_group_response(hashes, threshold, len(paths))
 

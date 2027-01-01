@@ -15,21 +15,17 @@ pillow-heif==1.9.0
 # Video Processing (for video frame extraction)
 opencv-python-headless==4.8.1.78
 
-# AI/ML Models
-transformers==5.25.0
-accelerate==1.15.0
-qwen-vl-utils==0.0.8
+# AI/ML — CLIP backbone for aesthetic scoring (VLM inference runs via Ollama,
+# so transformers/accelerate/qwen-vl-utils are intentionally not needed)
 open-clip-torch==2.26.1
 
-# Optional: AWQ/quantization support
-# bitsandbytes==0.43.1
+# Numeric DSP for audio feature extraction
+numpy>=1.26
 
-# Document Processing
+# Document Processing (PDF text/rendering, DOCX text)
 pypdfium2==4.24.0
 python-docx==1.1.0
 
-# Audio metadata extraction
+# Audio metadata + decoding for feature analysis
 mutagen>=1.47.0
-
-# OpenAI API (for potential cloud fallback)
-openai>=1.0.0
+soundfile==0.13.1

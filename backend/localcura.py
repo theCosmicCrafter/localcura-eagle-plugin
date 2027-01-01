@@ -29,6 +29,7 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif", "
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".aac", ".m4a", ".ogg"}
 TEXT_EXTENSIONS = {".txt", ".md", ".rtf", ".json", ".csv"}
+DOCUMENT_EXTENSIONS = {".pdf", ".docx"}
 
 load_dotenv()
 
@@ -59,6 +60,28 @@ try:
     HAVE_MUTAGEN = True
 except ImportError:
     HAVE_MUTAGEN = False
+
+# Audio signal analysis and document extraction live in sibling modules.
+# Dual imports cover both `uvicorn backend.localcura:app` and direct
+# `python backend/localcura.py` execution.
+try:
+    from backend.audio_dsp import analyze_audio_bytes
+except ImportError:
+    try:
+        from audio_dsp import analyze_audio_bytes
+    except ImportError:
+        analyze_audio_bytes = None
+        logger.warning("soundfile/numpy not available. Audio signal analysis will be disabled.")
+
+try:
+    from backend.document_extract import extract_document, is_text_rich
+except ImportError:
+    try:
+        from document_extract import extract_document, is_text_rich
+    except ImportError:
+        extract_document = None
+        is_text_rich = None
+        logger.warning("pypdfium2/python-docx not available. Document processing will be disabled.")
 
 MAX_TEXT_CHARS = 6000
 MAX_IMAGE_SIZE = (1024, 1024)  # Max dimensions for processing
@@ -518,6 +541,11 @@ def determine_media_kind(filename: str, content_type: Optional[str]) -> str:
         return "audio"
     if suffix in TEXT_EXTENSIONS or (content_type and content_type.startswith("text/")):
         return "text"
+    if suffix in DOCUMENT_EXTENSIONS or content_type in (
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ):
+        return "document"
     return "unknown"
 
 
@@ -926,6 +954,63 @@ class LocalCuraApp:
             _set_cached(contents, result, cache_opts)
             return result
 
+        if media_kind == "document":
+            if extract_document is None:
+                return {
+                    "file": filename,
+                    "media_kind": media_kind,
+                    "error": "Document processing requires pypdfium2 and python-docx",
+                    "retryable": False,
+                }
+            try:
+                extracted = extract_document(filename, contents)
+                if "error" in extracted:
+                    return {
+                        "file": filename,
+                        "media_kind": media_kind,
+                        "error": extracted["error"],
+                        "retryable": False,
+                    }
+
+                if is_text_rich(extracted):
+                    # Text-rich document: analyze the extracted text
+                    text_payload = extracted["text"][:MAX_TEXT_CHARS]
+                    if len(extracted["text"]) > MAX_TEXT_CHARS:
+                        text_payload += "\n\n[Truncated for analysis]"
+                    doc_prompt = self._build_prompt("text")
+                    analysis = self.client.analyze_text(text_payload, doc_prompt, model=model_override)
+                    result = self._format_result(filename, analysis, media_kind)
+                    result["extraction"] = "text"
+                elif extracted.get("first_page_image") is not None:
+                    # Scanned/visual PDF: analyze a render of the first page
+                    doc_prompt = self._build_prompt("image")
+                    image = compress_image_if_needed(extracted["first_page_image"])
+                    analysis = self.client.analyze_image(image, doc_prompt, model=model_override)
+                    result = self._format_result(filename, analysis, media_kind)
+                    result["extraction"] = "visual"
+                else:
+                    return {
+                        "file": filename,
+                        "media_kind": media_kind,
+                        "error": "Document has no extractable text or renderable pages",
+                        "retryable": False,
+                    }
+
+                if extracted.get("pages"):
+                    result["pages"] = extracted["pages"]
+                if "tags" in result and isinstance(result["tags"], list):
+                    result["tags"] = sanitize_tags(result["tags"])[:max_tags]
+                _set_cached(contents, result, cache_opts)
+                return result
+            except Exception as e:
+                logger.error("Error processing document %s: %s", filename, e)
+                return {
+                    "file": filename,
+                    "media_kind": media_kind,
+                    "error": f"Document processing failed: {str(e)}",
+                    "retryable": False,
+                }
+
         if media_kind == "video":
             if not HAVE_CV2:
                 return {
@@ -989,10 +1074,25 @@ class LocalCuraApp:
             try:
                 audio_info = extract_audio_metadata(filename, contents)
                 text_payload = audio_info["text"]
+
+                # Signal-level analysis: measured tempo/key/loudness/brightness
+                # give the LLM real evidence instead of filename numerology.
+                signal_result = None
+                if analyze_audio_bytes is not None:
+                    signal_result = analyze_audio_bytes(contents)
+                    if signal_result and "summary" in signal_result:
+                        text_payload += (
+                            "\n\nMeasured signal-level analysis "
+                            "(these are real measurements — trust them over inference):\n"
+                            + signal_result["summary"]
+                        )
+
                 prompt = self._build_prompt(media_kind)
                 analysis = self.client.analyze_text(text_payload, prompt, model=model_override)
                 result = self._format_result(filename, analysis, media_kind)
                 result["audio_metadata"] = audio_info["metadata"]
+                if signal_result and "features" in signal_result:
+                    result["audio_features"] = signal_result["features"]
                 if "tags" in result and isinstance(result["tags"], list):
                     result["tags"] = sanitize_tags(result["tags"])[:max_tags]
                 _set_cached(contents, result, cache_opts)

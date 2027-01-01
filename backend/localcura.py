@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import sqlite3
+from contextlib import asynccontextmanager
 import threading
 import time
 from io import BytesIO
@@ -82,6 +83,15 @@ except ImportError:
         extract_document = None
         is_text_rich = None
         logger.warning("pypdfium2/python-docx not available. Document processing will be disabled.")
+
+try:
+    from backend.aesthetic_scorer import get_scorer
+except ImportError:
+    try:
+        from aesthetic_scorer import get_scorer
+    except ImportError:
+        get_scorer = None
+        logger.warning("torch/open-clip not available. CLIP aesthetic scoring will be disabled.")
 
 MAX_TEXT_CHARS = 6000
 MAX_IMAGE_SIZE = (1024, 1024)  # Max dimensions for processing
@@ -852,15 +862,34 @@ class LocalCuraApp:
         )
         verify_tags = opts.get("verify_tags", True)
         max_tags = int(opts.get("max_tags") or os.getenv("MAX_TAGS", "30"))
+        aesthetic_scoring = opts.get(
+            "aesthetic_scoring",
+            os.getenv("AESTHETIC_SCORING", "true").lower() == "true",
+        )
         cache_opts = {
             "model": model_override or self.cfg.ollama_model,
             "extract_metadata": extract_metadata,
             "extract_colors": extract_colors,
             "verify_tags": verify_tags,
             "max_tags": max_tags,
+            "aesthetic_scoring": aesthetic_scoring,
         }
 
         media_kind = determine_media_kind(filename or "", content_type)
+
+        # Library vocabulary the frontend learns over time; a soft preference,
+        # deliberately excluded from the cache key so vocab drift doesn't
+        # invalidate cached analyses.
+        preferred_tags = [str(t) for t in (opts.get("preferred_tags") or [])][:50]
+
+        def with_vocabulary(base_prompt: str) -> str:
+            if not preferred_tags:
+                return base_prompt
+            return base_prompt + (
+                "\n\nEXISTING LIBRARY VOCABULARY: The user's library already uses "
+                "these tags. Prefer these exact terms over synonyms whenever they "
+                "accurately apply: " + ", ".join(preferred_tags)
+            )
 
         # Check cache (skip for text since contents may vary by read mode)
         if media_kind != "text":
@@ -885,7 +914,7 @@ class LocalCuraApp:
                 "retryable": False,
             }
         
-        prompt = self._build_prompt(media_kind)
+        prompt = with_vocabulary(self._build_prompt(media_kind))
 
         if media_kind == "image":
             try:
@@ -911,7 +940,11 @@ class LocalCuraApp:
                 
                 analysis = self.client.analyze_image(image, prompt, model=model_override)
                 result = self._format_result(filename, analysis, media_kind)
-                
+
+                # Measured CLIP aesthetic score overrides the LLM's invented one
+                if aesthetic_scoring:
+                    self._apply_real_aesthetic(result, [image])
+
                 # Extract color palette
                 if extract_colors:
                     cv = ColorExtractor(n_dominant=5)
@@ -977,13 +1010,13 @@ class LocalCuraApp:
                     text_payload = extracted["text"][:MAX_TEXT_CHARS]
                     if len(extracted["text"]) > MAX_TEXT_CHARS:
                         text_payload += "\n\n[Truncated for analysis]"
-                    doc_prompt = self._build_prompt("text")
+                    doc_prompt = with_vocabulary(self._build_prompt("text"))
                     analysis = self.client.analyze_text(text_payload, doc_prompt, model=model_override)
                     result = self._format_result(filename, analysis, media_kind)
                     result["extraction"] = "text"
                 elif extracted.get("first_page_image") is not None:
                     # Scanned/visual PDF: analyze a render of the first page
-                    doc_prompt = self._build_prompt("image")
+                    doc_prompt = with_vocabulary(self._build_prompt("image"))
                     image = compress_image_if_needed(extracted["first_page_image"])
                     analysis = self.client.analyze_image(image, doc_prompt, model=model_override)
                     result = self._format_result(filename, analysis, media_kind)
@@ -1056,11 +1089,13 @@ class LocalCuraApp:
                     analysis = self._merge_video_analyses(all_analyses)
 
                 result = self._format_result(filename, analysis, media_kind)
+                if aesthetic_scoring:
+                    self._apply_real_aesthetic(result, frames)
                 if "tags" in result and isinstance(result["tags"], list):
                     result["tags"] = sanitize_tags(result["tags"])[:max_tags]
                 _set_cached(contents, result, cache_opts)
                 return result
-                
+
             except Exception as e:
                 logger.error("Error processing video %s: %s", filename, e)
                 return {
@@ -1087,7 +1122,7 @@ class LocalCuraApp:
                             + signal_result["summary"]
                         )
 
-                prompt = self._build_prompt(media_kind)
+                prompt = with_vocabulary(self._build_prompt(media_kind))
                 analysis = self.client.analyze_text(text_payload, prompt, model=model_override)
                 result = self._format_result(filename, analysis, media_kind)
                 result["audio_metadata"] = audio_info["metadata"]
@@ -1114,6 +1149,23 @@ class LocalCuraApp:
         }
         _set_cached(contents, result)
         return result
+
+    def _apply_real_aesthetic(self, result: Dict[str, Any], images: List[Image.Image]) -> None:
+        """Replace the LLM-invented aesthetic score with the measured CLIP one.
+
+        Only applies when the scorer loads successfully; otherwise the
+        LLM-reported score stands and the source stays 'llm'.
+        """
+        if get_scorer is None or not images:
+            return
+        try:
+            scorer = get_scorer()
+            scores = scorer.score_batch(images)
+            if scores:
+                result["aesthetic"] = round(sum(scores) / len(scores), 1)
+                result["aesthetic_source"] = "clip"
+        except Exception as e:
+            logger.warning("Aesthetic scoring skipped: %s", e)
 
     def _build_prompt(self, media_kind: str) -> str:
         if media_kind == "text":
@@ -1218,6 +1270,7 @@ class LocalCuraApp:
             "suggested_name": normalized.get("suggested_name"),
             "description": normalized.get("description") or normalized.get("synopsis"),
             "aesthetic": round(aesthetic, 1),
+            "aesthetic_source": "llm",
         }
 
     @staticmethod
@@ -1338,8 +1391,26 @@ app_instance = LocalCuraApp()
 # NOTE: the analysis cache intentionally survives restarts (SQLite-backed).
 # Use POST /cache/clear to invalidate it explicitly.
 
-# Create FastAPI app
-app = FastAPI(title="LocalCura qwen3-vl")
+# Create FastAPI app — lifespan prewarms the aesthetic scorer in a daemon
+# thread so first-time weight downloads never block a user request.
+
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if get_scorer is not None and os.getenv("AESTHETIC_SCORING", "true").lower() == "true":
+        def _warm() -> None:
+            try:
+                scorer = get_scorer()
+                scorer.available()  # triggers the lazy load (~900 MB first time)
+            except Exception as e:
+                logger.warning("Aesthetic scorer prewarm failed: %s", e)
+
+        threading.Thread(target=_warm, daemon=True, name="aesthetic-prewarm").start()
+    yield
+
+
+app = FastAPI(title="LocalCura qwen3-vl", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1506,7 +1577,8 @@ def compute_perceptual_hash(image: Image.Image, hash_size: int = 8) -> int:
     """Compute average hash (aHash) for image similarity comparison."""
     # Resize to hash_size x hash_size and convert to grayscale
     small = image.convert('L').resize((hash_size, hash_size), Image.LANCZOS)
-    pixels = list(small.getdata())
+    # tobytes() is stable across Pillow versions — getdata() is deprecated in 13
+    pixels = list(small.tobytes())
     avg = sum(pixels) / len(pixels)
     # Create hash: 1 if pixel > average, else 0
     bits = ''.join('1' if p > avg else '0' for p in pixels)

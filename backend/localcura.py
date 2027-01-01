@@ -103,7 +103,6 @@ TAG_FIELDS = {
     "lighting",
     "color_and_tone",
     "time_or_season",
-    "similar_artists",
     "mood",
     "instrumentation",
     "structure",
@@ -118,7 +117,6 @@ TAG_FIELDS = {
     "audience_and_intent",
     "entities",
     "named_entities",
-    "similar_authors",
 }
 
 # Simple in-memory LRU cache for analysis results, backed by a persistent
@@ -201,7 +199,7 @@ def _db_count() -> int:
 # Bump when the analysis contract changes (new output keys, prompt structure,
 # template semantics) so entries written by older versions are re-analyzed
 # instead of silently serving stale-format results forever.
-CACHE_SCHEMA_VERSION = "3"
+CACHE_SCHEMA_VERSION = "4"
 
 
 def _cache_key(contents: bytes, options: Optional[Dict[str, Any]] = None) -> str:

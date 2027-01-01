@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import unicodedata
 import json
 import logging
 import os
@@ -197,24 +198,57 @@ def _db_count() -> int:
         return 0
 
 
+# Bump when the analysis contract changes (new output keys, prompt structure,
+# template semantics) so entries written by older versions are re-analyzed
+# instead of silently serving stale-format results forever.
+CACHE_SCHEMA_VERSION = "3"
+
+
 def _cache_key(contents: bytes, options: Optional[Dict[str, Any]] = None) -> str:
     h = hashlib.sha256(contents)
+    h.update(CACHE_SCHEMA_VERSION.encode("utf-8"))
     if options:
         h.update(json.dumps(options, sort_keys=True, default=str).encode("utf-8"))
     return h.hexdigest()
 
+def _cache_entry_valid(hit: Dict[str, Any]) -> bool:
+    """Reject poisoned cache entries.
+
+    Entries written before error-propagation fixes can contain failures
+    (error key) or empty analyses (no description AND no tags) that would
+    otherwise be served forever. Treating them as misses re-analyzes the
+    file, so existing user caches self-heal on upgrade.
+    """
+    if not isinstance(hit, dict):
+        return False
+    if "error" in hit:
+        return False
+    if not hit.get("description") and not hit.get("tags"):
+        return False
+    return True
+
+
 def _get_cached(contents: bytes, options: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     key = _cache_key(contents, options)
     hit = _analysis_cache.get(key)
+    if hit is not None and not _cache_entry_valid(hit):
+        del _analysis_cache[key]
+        hit = None
     if hit is not None:
         return hit
     # Fall through to the persistent store; promote hits back to memory
     hit = _db_get(key)
+    if hit is not None and not _cache_entry_valid(hit):
+        hit = None
     if hit is not None:
         _analysis_cache[key] = hit
     return hit
 
 def _set_cached(contents: bytes, result: Dict[str, Any], options: Optional[Dict[str, Any]] = None) -> None:
+    # Never cache failures — a transient Ollama error must not become a
+    # permanent empty answer for this file.
+    if "error" in result:
+        return
     key = _cache_key(contents, options)
     if len(_analysis_cache) >= _CACHE_MAX_SIZE:
         # Evict oldest entry (simple: clear half)
@@ -321,10 +355,17 @@ def render_prompt_from_template(
             example_keys.append(m.group(1))
     if any(r.get("type") == "description" for r in template.get("rules", [])):
         example_keys.insert(0, "description")
+    # A merged rename template means the model must also produce the new
+    # name — without naming the output key, nothing tells the model what
+    # field to write it to and suggested_name never appears in responses.
+    if rename_template and any(
+        r.get("type") == "name" for r in rename_template.get("rules", [])
+    ):
+        example_keys.append("suggested_name")
     if example_keys:
         lines.append("")
         parts = [
-            f'"{k}": "..."' if k == "description" else f'"{k}": ["..."]'
+            f'"{k}": "..."' if k in ("description", "suggested_name") else f'"{k}": ["..."]'
             for k in dict.fromkeys(example_keys)
         ]
         lines.append("OUTPUT FORMAT — a single JSON object with exactly these keys:")
@@ -478,9 +519,13 @@ class TagVerifier:
         out = []
         for t in tags:
             s = str(t).strip()
-            # Strip any "Word: " prefix first
-            s = re.sub(r"^[A-Za-z][A-Za-z\s]*\s*[:\-]\s*", "", s)
+            # Strip any "Word: " prefix first (colon, or spaced hyphen —
+            # never a bare hyphen, which belongs to compounds like "close-up")
+            s = re.sub(r"^[A-Za-z][A-Za-z\s]*?\s*(?::|\s-\s)\s*", "", s)
             s = s.lower()
+            # Fold accented characters to ASCII rather than deleting them
+            # ("café" -> "cafe", not "caf")
+            s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
             s = re.sub(r'[^a-z0-9\s\-/#]', '', s)
             s = re.sub(r'\s+', ' ', s)
             if s:
@@ -724,6 +769,11 @@ class OllamaClient:
             "model": active_model,
             "stream": False,
             "format": "json",
+            # Thinking-capable models (qwen3-vl, qwen3.x) burn their generation
+            # budget on hidden reasoning; combined with format=json this can
+            # leave zero tokens for actual content — empty responses that fail
+            # JSON parsing. Thinking adds nothing for structured extraction.
+            "think": os.getenv("OLLAMA_THINK", "false").lower() == "true",
             "messages": [
                 {"role": "system", "content": prompt},
                 user_payload,
@@ -732,70 +782,116 @@ class OllamaClient:
                 "temperature": float(os.getenv("OLLAMA_TEMPERATURE", "0.1")),
                 # Multi-frame video analysis sends several images; each consumes
                 # vision tokens, and truncated output breaks JSON parsing.
-                "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "8192")),
+                # Input (prompt + document text + vision tokens) plus worst-case
+                # thinking burn can total 10k+ tokens — at 8192 the window
+                # itself runs out before content starts, no matter how large
+                # num_predict is. 16k covers dense documents with headroom;
+                # qwen3-vl's native context is far larger.
+                "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "16384")),
+                # Thinking models can burn 1500-2500+ tokens on hidden
+                # reasoning before content starts — and the think/disable
+                # flag is not honored by all model templates. The budget must
+                # cover worst-case reasoning PLUS the JSON payload or content
+                # is truncated to nothing. Headroom is free: the cap only
+                # binds when generation actually runs long.
+                "num_predict": int(os.getenv("OLLAMA_NUM_PREDICT", "8192")),
             },
         }
 
-        try:
-            logger.info(
-                "Sending request to Ollama at %s (model: %s)...",
-                url,
-                active_model,
-            )
-            # Aligned with Ollama defaults: NUM_PARALLEL=1 means sequential processing
-            # 120s timeout allows for slower vision model inference on large images
-            response = requests.post(url, json=payload, timeout=120)
-
-            if response.status_code != 200:
-                # Handle specific Ollama error codes for better client retry logic
-                if response.status_code == 503:
-                    logger.warning("Ollama queue full (503): %s", response.text)
-                    return {
-                        "error": "Ollama queue full (503) - retry later",
-                        "retryable": True,
-                        "status": 503,
-                    }
-                elif response.status_code == 504:
-                    logger.warning("Ollama timeout (504): %s", response.text)
-                    return {
-                        "error": "Ollama timeout (504) - retry later",
-                        "retryable": True,
-                        "status": 504,
-                    }
-                else:
-                    logger.error("Ollama Error %s: %s", response.status_code, response.text)
-                    return {
-                        "error": f"Ollama HTTP {response.status_code}",
-                        "raw": response.text,
-                    }
-
-            result = response.json()
-            content = result.get("message", {}).get("content", "")
-
+        # Empty or unparseable output is usually transient (thinking-model
+        # budget exhaustion, sampling degeneracy), so retry once with a small
+        # temperature bump to break deterministic repetition.
+        max_attempts = 2
+        last_content = ""
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                payload["options"]["temperature"] = min(
+                    1.0, payload["options"]["temperature"] + 0.2
+                )
+                logger.info("Retrying Ollama request (attempt %d)...", attempt + 1)
             try:
-                data = json.loads(content)
-                logger.info("Ollama raw response keys: %s", list(data.keys()))
-                return data
-            except json.JSONDecodeError:
-                logger.error("Failed to parse JSON from Ollama. Raw: %s", content[:500])
-                return {"error": "Invalid JSON response", "raw": content}
+                logger.info(
+                    "Sending request to Ollama at %s (model: %s)...",
+                    url,
+                    active_model,
+                )
+                # Aligned with Ollama defaults: NUM_PARALLEL=1 means sequential processing
+                # 120s timeout allows for slower vision model inference on large images
+                response = requests.post(url, json=payload, timeout=300)
 
-        except requests.exceptions.Timeout:
-            logger.error("Ollama request timed out after 120s")
-            return {
-                "error": "Request timeout (120s) - Ollama may be busy",
-                "retryable": True,
-                "status": 504,
-            }
-        except requests.exceptions.ConnectionError as e:
-            logger.error(f"Ollama connection error: {e}")
-            return {
-                "error": f"Connection error - Ollama may not be running: {e}",
-                "retryable": False,
-            }
-        except Exception as e:
-            logger.error("Ollama inference failed: %s", e)
-            return {"error": str(e)}
+                if response.status_code != 200:
+                    # Handle specific Ollama error codes for better client retry logic
+                    if response.status_code == 503:
+                        logger.warning("Ollama queue full (503): %s", response.text)
+                        return {
+                            "error": "Ollama queue full (503) - retry later",
+                            "retryable": True,
+                            "status": 503,
+                        }
+                    elif response.status_code == 504:
+                        logger.warning("Ollama timeout (504): %s", response.text)
+                        return {
+                            "error": "Ollama timeout (504) - retry later",
+                            "retryable": True,
+                            "status": 504,
+                        }
+                    else:
+                        logger.error("Ollama Error %s: %s", response.status_code, response.text)
+                        return {
+                            "error": f"Ollama HTTP {response.status_code}",
+                            "raw": response.text,
+                        }
+
+                result = response.json()
+                content = result.get("message", {}).get("content", "") or ""
+                # Some model/ollama combinations inline reasoning as
+                # <think>...</think> inside content instead of using the
+                # separate thinking field — strip it before JSON parsing.
+                if "<think>" in content:
+                    # Complete blocks first, then any unclosed trailing block
+                    # (truncated reasoning — a no-op when none exists).
+                    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+                    content = re.sub(r"<think>.*$", "", content, flags=re.DOTALL).strip()
+                last_content = content
+
+                try:
+                    data = json.loads(content)
+                    if not data:
+                        raise json.JSONDecodeError("empty JSON object", content, 0)
+                    logger.info("Ollama raw response keys: %s", list(data.keys()))
+                    return data
+                except json.JSONDecodeError:
+                    logger.warning(
+                        "Failed to parse JSON from Ollama (attempt %d/%d). Raw: %s",
+                        attempt + 1,
+                        max_attempts,
+                        content[:300],
+                    )
+                    continue
+
+            except requests.exceptions.Timeout:
+                logger.error("Ollama request timed out after 300s")
+                return {
+                    "error": "Request timeout (300s) - Ollama may be busy",
+                    "retryable": True,
+                    "status": 504,
+                }
+            except requests.exceptions.ConnectionError as e:
+                logger.error(f"Ollama connection error: {e}")
+                return {
+                    "error": f"Connection error - Ollama may not be running: {e}",
+                    "retryable": False,
+                }
+            except Exception as e:
+                logger.error("Ollama inference failed: %s", e)
+                return {"error": str(e)}
+
+        logger.error("Ollama produced no parseable JSON after %d attempts", max_attempts)
+        return {
+            "error": "Invalid JSON response after retries",
+            "raw": last_content[:500],
+            "retryable": True,
+        }
 
     def analyze_image(
         self, image: Image.Image, prompt: str, model: Optional[str] = None,
@@ -1204,9 +1300,9 @@ class LocalCuraApp:
     def _build_prompt(self, media_kind: str, filename: Optional[str] = None) -> str:
         stem = Path(filename).stem if filename else None
         if media_kind == "text":
-            return render_prompt_from_template(self.text_template, filename=stem)
+            return render_prompt_from_template(self.text_template, self.rename_template, filename=stem)
         if media_kind == "audio":
-            return render_prompt_from_template(self.audio_template, filename=stem)
+            return render_prompt_from_template(self.audio_template, self.rename_template, filename=stem)
         if media_kind == "video":
             return render_prompt_from_template(self.video_template, self.rename_template, filename=stem)
         return render_prompt_from_template(
@@ -1281,6 +1377,20 @@ class LocalCuraApp:
     def _format_result(
         self, filename: str, analysis: Dict[str, Any], media_kind: str
     ) -> Dict[str, Any]:
+        # An analysis-level failure must surface as a top-level error so batch
+        # accounting is honest — otherwise the item is silently "processed"
+        # with empty tags and the user never knows nothing was written.
+        if "error" in analysis:
+            err = {
+                "file": filename,
+                "media_kind": media_kind,
+                "error": analysis["error"],
+            }
+            if analysis.get("retryable"):
+                err["retryable"] = True
+            if analysis.get("status"):
+                err["status"] = analysis["status"]
+            return err
         normalized = self._normalize_analysis(analysis)
         tags = self._extract_tags(normalized)
 
@@ -1395,8 +1505,10 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
         r"^time_or_season\s*[:\-]\s*",
     ]
     # Catch-all: any word chain (incl. slash-chained categories like
-    # "Genre/Lighting: x") followed by colon at start
-    CATCH_ALL = r"^[A-Za-z][A-Za-z\s/]*\s*[:\-]\s*"
+    # "Genre/Lighting: x") followed by a colon, or a spaced hyphen
+    # ("Genre - rock"). A bare hyphen is NOT a delimiter — hyphenated
+    # compounds like "close-up" and "pour-over" are legitimate tags.
+    CATCH_ALL = r"^[A-Za-z][A-Za-z\s/]*?\s*(?::|\s-\s)\s*"
     
     out = []
     for tag in tag_list:
@@ -1564,7 +1676,7 @@ async def process_batch(files: List[UploadFile] = File(...)):
             results.append({"file": file.filename, "error": str(e)})
     return {
         "total": len(files),
-        "processed": len(results),
+        "processed": sum(1 for r in results if "error" not in r),
         "errors": errors,
         "results": results,
     }
@@ -1599,7 +1711,7 @@ async def process_batch_paths(payload: Dict[str, Any]):
 
     return {
         "total": len(paths),
-        "processed": len(results),
+        "processed": sum(1 for r in results if "error" not in r),
         "errors": errors,
         "results": results,
     }

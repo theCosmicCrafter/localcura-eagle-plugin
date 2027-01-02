@@ -23,7 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, UploadFile
+from pydantic import BaseModel
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 import colorsys
@@ -1666,6 +1667,69 @@ def cache_clear():
     return {"status": "cleared"}
 
 
+class SetModelRequest(BaseModel):
+    model: str
+
+
+@app.post("/set_model")
+def set_model(req: SetModelRequest):
+    """Hot-swap the active Ollama model without restarting the server.
+
+    Ported from unified-eagle-tagger. The Config object is shared by
+    reference with the OllamaClient, so one mutation propagates everywhere.
+    """
+    if not req.model or not req.model.strip():
+        raise HTTPException(status_code=400, detail="model name is required")
+    new_model = req.model.strip()
+    old_model = app_instance.cfg.ollama_model
+    if new_model == old_model:
+        return {"ok": True, "previous": old_model, "current": new_model, "changed": False}
+    # Verify the model exists in Ollama before committing
+    base = app_instance.cfg.ollama_base_url.rstrip("/").removesuffix("/api")
+    try:
+        resp = requests.get(f"{base}/api/tags", timeout=5)
+        installed = [m.get("name", "") for m in resp.json().get("models", [])]
+        # ollama accepts both 'name' and 'name:latest' spellings
+        if new_model not in installed and f"{new_model}:latest" not in installed:
+            raise HTTPException(
+                status_code=404,
+                detail=f"model '{new_model}' is not installed in Ollama",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass  # ollama unreachable — allow the swap anyway, errors surface at inference
+    app_instance.cfg.ollama_model = new_model
+    logger.info("Model switched: %s -> %s", old_model, new_model)
+    return {"ok": True, "previous": old_model, "current": new_model, "changed": True}
+
+
+@app.get("/capabilities")
+def get_capabilities():
+    """Feature availability map so the UI can adapt instead of failing.
+
+    Ported from unified-eagle-tagger's design; reports localcura features.
+    """
+    return {
+        "server_version": SERVER_VERSION,
+        "model": app_instance.cfg.ollama_model,
+        "features": {
+            "images": True,
+            "video": True,
+            "audio": True,
+            "documents": True,
+            "similarity_grouping": True,
+            "aesthetic_scoring": True,
+            "color_palette": True,
+            "comfyui_metadata": True,
+            "rename": True,
+            "batch_by_paths": True,
+            "response_cache": True,
+            "hot_model_swap": True,
+        },
+    }
+
+
 @app.get("/models")
 def list_models():
     """List installed Ollama models with vision capability detection."""
@@ -1679,8 +1743,19 @@ def list_models():
             name = m.get("name", "")
             size = m.get("size", 0)
             size_gb = round(size / (1024 ** 3), 2) if size else 0
-            # Heuristic: vision models usually have 'vl' or vision-related names
-            is_vision = any(k in name.lower() for k in ['vl', 'vision', 'llava', 'bakllava', 'moondream', 'cogvlm'])
+            # Authoritative: Ollama /api/show reports a capabilities list that
+            # includes 'vision' for VLMs of any architecture (ported from
+            # unified-eagle-tagger). Name heuristic is only a fallback.
+            is_vision = None
+            try:
+                show = requests.post(f"{base}/api/show", json={"name": name}, timeout=3)
+                if show.status_code == 200:
+                    caps = [c.lower() for c in (show.json().get("capabilities") or [])]
+                    is_vision = "vision" in caps
+            except Exception:
+                pass
+            if is_vision is None:
+                is_vision = any(k in name.lower() for k in ['vl', 'vision', 'llava', 'bakllava', 'moondream', 'cogvlm'])
             models.append({
                 "name": name,
                 "size_gb": size_gb,

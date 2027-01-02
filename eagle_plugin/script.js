@@ -2167,6 +2167,29 @@ function _topicKeywordRegex(kw) {
     return re;
 }
 
+// Generation-metadata fingerprints: embedded version stamps ('_v2'),
+// model-name tokens ('sdxl', 'sd15', 'xl_v'), and precision/quantization
+// suffixes ('fp16', 'fp32', 'int8').
+const _TAG_NOISE_RE = /_v\d+|xl_v|sdxl|sd1[._]?5|(?:fp16|fp32|int8)$/i;
+
+// Strip generation/provenance noise from tags before keyword scoring.
+// The tagger's own pipeline lowercases everything it writes, so any tag
+// containing an uppercase letter is foreign text (LoRA names, prompt
+// fragments). Underscores mark snake_case filenames/metadata — the curated
+// vocabulary uses spaces/hyphens. If every tag would be dropped the
+// original list is returned: a noisy signal beats none.
+function filterTopicTags(tags) {
+    const clean = tags.filter(t => {
+        const s = String(t);
+        if (/^(src|lora|model):/i.test(s)) return false; // provenance prefix
+        if (/[A-Z]/.test(s)) return false;               // cased = foreign text
+        if (s.includes('_')) return false;               // snake_case metadata
+        if (_TAG_NOISE_RE.test(s)) return false;         // model/version token
+        return true;
+    });
+    return clean.length ? clean : tags;
+}
+
 // Derive ONE canonical topic for an item. Pure — unit-tested.
 function deriveTopic(item) {
     const ext = String(item && item.ext || '').toLowerCase().replace(/^\./, '');
@@ -2176,7 +2199,7 @@ function deriveTopic(item) {
 
     // Tag hits weigh 2 (curated vocabulary written by the tagger);
     // annotation hits weigh 1 (free text, noisier).
-    const tagText = (Array.isArray(item && item.tags) ? item.tags : [])
+    const tagText = filterTopicTags(Array.isArray(item && item.tags) ? item.tags : [])
         .map(t => String(t).toLowerCase()).join('\n');
     const annotationText = String(item && item.annotation || '').toLowerCase();
 

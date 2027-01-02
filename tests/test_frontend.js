@@ -314,6 +314,37 @@ vm.runInContext(src, sandbox, { filename: 'script.js' });
     check('topic: word-boundary (catalog ≠ cat)',
         deriveTopic({ tags: ['catalog', 'metadata'] }) === 'misc');
 
+    // ---- auto-file: tag noise hygiene --------------------------------------
+    const filterTopicTags = vm.runInContext('filterTopicTags', sandbox);
+    check('filter: drops src:/lora:/model: prefixes',
+        JSON.stringify(filterTopicTags(['src:3D_Assets', 'SRC: x', 'LoRA: y', 'model:z', 'dragon']))
+            === '["dragon"]');
+    check('filter: drops underscore tags',
+        JSON.stringify(filterTopicTags(['double_exposure', 'snake_case_name', 'low-key style']))
+            === '["low-key style"]');
+    check('filter: drops version/precision/model tokens',
+        JSON.stringify(filterTopicTags(['name fp16', 'q int8', 'sdxl base', 'sd15', 'dragon']))
+            === '["dragon"]');
+    check('filter: drops uppercase tags (foreign/provenance text)',
+        JSON.stringify(filterTopicTags(['Fenrisxl', 'Low-Key Lighting Style', 'dragon', 'soft lighting']))
+            === '["dragon","soft lighting"]');
+    check('filter: all-noise input falls back to unfiltered',
+        JSON.stringify(filterTopicTags(['Fenrisxl_v164fp16', 'src:x']))
+            === '["Fenrisxl_v164fp16","src:x"]');
+    check('filter: keeps clean vocabulary untouched',
+        JSON.stringify(filterTopicTags(['portrait', 'soft lighting', 'low-key']))
+            === '["portrait","soft lighting","low-key"]');
+    check('filter: empty input → empty output',
+        JSON.stringify(filterTopicTags([])) === '[]');
+    // Bake-off regression: this exact tag set mis-filed as 'landscape' because
+    // a LoRA name contained the word 'Landscape'.
+    const noisyTags = ['Fenrisxl_v164fp16', 'Darksurrealismai', 'Low-Key Lighting Style',
+        'Double_exposure', 'Neonoir', 'With A Cosmic Landscape Double', 'dragon'];
+    check('topic: noise-polluted tags do not yield landscape',
+        deriveTopic({ tags: noisyTags }) !== 'landscape', deriveTopic({ tags: noisyTags }));
+    check('topic: surviving content tag drives the topic',
+        deriveTopic({ tags: noisyTags }) === 'creature', deriveTopic({ tags: noisyTags }));
+
     // ---- auto-file: date skeleton ------------------------------------------
     const itemDateString = vm.runInContext('itemDateString', sandbox);
     const fixedNow = new Date(2025, 5, 15, 12, 0, 0).getTime(); // local noon 2025-06-15

@@ -7,18 +7,24 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import unicodedata
+import uuid
 import json
 import logging
 import os
 import re
+import sqlite3
+from contextlib import asynccontextmanager
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, UploadFile
+from pydantic import BaseModel
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 import colorsys
@@ -27,6 +33,7 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif", "
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".aac", ".m4a", ".ogg"}
 TEXT_EXTENSIONS = {".txt", ".md", ".rtf", ".json", ".csv"}
+DOCUMENT_EXTENSIONS = {".pdf", ".docx"}
 
 load_dotenv()
 
@@ -58,6 +65,45 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
+# Audio signal analysis and document extraction live in sibling modules.
+# Dual imports cover both `uvicorn backend.localcura:app` and direct
+# `python backend/localcura.py` execution.
+try:
+    from backend.audio_dsp import analyze_audio_bytes
+except ImportError:
+    try:
+        from audio_dsp import analyze_audio_bytes
+    except ImportError:
+        analyze_audio_bytes = None
+        logger.warning("soundfile/numpy not available. Audio signal analysis will be disabled.")
+
+try:
+    from backend.document_extract import extract_document, is_text_rich
+except ImportError:
+    try:
+        from document_extract import extract_document, is_text_rich
+    except ImportError:
+        extract_document = None
+        is_text_rich = None
+        logger.warning("pypdfium2/python-docx not available. Document processing will be disabled.")
+
+try:
+    from backend.aesthetic_scorer import get_scorer
+except ImportError:
+    try:
+        from aesthetic_scorer import get_scorer
+    except ImportError:
+        get_scorer = None
+        logger.warning("torch/open-clip not available. CLIP aesthetic scoring will be disabled.")
+
+try:
+    from backend import nsfw_classifier
+except ImportError:
+    try:
+        import nsfw_classifier
+    except ImportError:
+        nsfw_classifier = None
+
 MAX_TEXT_CHARS = 6000
 MAX_IMAGE_SIZE = (1024, 1024)  # Max dimensions for processing
 MAX_FILE_SIZE_MB = 50  # Max file size in MB
@@ -67,7 +113,6 @@ TAG_FIELDS = {
     "lighting",
     "color_and_tone",
     "time_or_season",
-    "similar_artists",
     "mood",
     "instrumentation",
     "structure",
@@ -82,24 +127,147 @@ TAG_FIELDS = {
     "audience_and_intent",
     "entities",
     "named_entities",
-    "similar_authors",
 }
 
-# Simple in-memory LRU cache for analysis results
+# Simple in-memory LRU cache for analysis results, backed by a persistent
+# SQLite store so cached analyses survive server restarts.
 _analysis_cache: Dict[str, Dict[str, Any]] = {}
 _CACHE_MAX_SIZE = 500
+_CACHE_DB_PATH = Path(os.getenv("LOCALCURA_CACHE_DB", str(log_dir / "analysis_cache.db")))
+_CACHE_DB_MAX_ROWS = int(os.getenv("LOCALCURA_CACHE_DB_ROWS", "5000"))
+_cache_db_lock = threading.Lock()
+_cache_db_conn: Optional[sqlite3.Connection] = None
+
+
+def _get_cache_db() -> sqlite3.Connection:
+    global _cache_db_conn
+    if _cache_db_conn is None:
+        _CACHE_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _cache_db_conn = sqlite3.connect(str(_CACHE_DB_PATH), check_same_thread=False)
+        _cache_db_conn.execute(
+            "CREATE TABLE IF NOT EXISTS analysis_cache ("
+            "key TEXT PRIMARY KEY, result TEXT NOT NULL, created_at REAL NOT NULL)"
+        )
+        _cache_db_conn.commit()
+    return _cache_db_conn
+
+
+def _db_get(key: str) -> Optional[Dict[str, Any]]:
+    try:
+        with _cache_db_lock:
+            row = _get_cache_db().execute(
+                "SELECT result FROM analysis_cache WHERE key = ?", (key,)
+            ).fetchone()
+        if row:
+            return json.loads(row[0])
+    except Exception as e:
+        logger.warning("Cache DB read failed: %s", e)
+    return None
+
+
+def _db_set(key: str, result: Dict[str, Any]) -> None:
+    try:
+        payload = json.dumps(result, default=str)
+        with _cache_db_lock:
+            conn = _get_cache_db()
+            conn.execute(
+                "INSERT OR REPLACE INTO analysis_cache (key, result, created_at) VALUES (?, ?, ?)",
+                (key, payload, time.time()),
+            )
+            # Evict oldest rows beyond the cap
+            row_count = conn.execute("SELECT COUNT(*) FROM analysis_cache").fetchone()[0]
+            if row_count > _CACHE_DB_MAX_ROWS:
+                excess = row_count - _CACHE_DB_MAX_ROWS + (_CACHE_DB_MAX_ROWS // 5)
+                conn.execute(
+                    "DELETE FROM analysis_cache WHERE key IN ("
+                    "SELECT key FROM analysis_cache ORDER BY created_at ASC LIMIT ?)",
+                    (excess,),
+                )
+            conn.commit()
+    except Exception as e:
+        logger.warning("Cache DB write failed: %s", e)
+
+
+def _db_clear() -> None:
+    try:
+        with _cache_db_lock:
+            conn = _get_cache_db()
+            conn.execute("DELETE FROM analysis_cache")
+            conn.commit()
+    except Exception as e:
+        logger.warning("Cache DB clear failed: %s", e)
+
+
+def _db_count() -> int:
+    try:
+        with _cache_db_lock:
+            return _get_cache_db().execute("SELECT COUNT(*) FROM analysis_cache").fetchone()[0]
+    except Exception:
+        return 0
+
+
+# Bump when the analysis contract changes (new output keys, prompt structure,
+# template semantics) so entries written by older versions are re-analyzed
+# instead of silently serving stale-format results forever.
+CACHE_SCHEMA_VERSION = "4"
+
+# Backend release version. The Eagle plugin compares this against the version
+# it expects so a forgotten long-running server from before an update is
+# surfaced as stale instead of silently adopted. Bump on every release that
+# ships backend changes.
+SERVER_VERSION = "1.2.0"
+
+# Random per-launch identity so clients can tell apart "the server I spawned"
+# from any other process answering on the same port.
+SERVER_INSTANCE_ID = uuid.uuid4().hex
+SERVER_STARTED_AT = time.time()
+
 
 def _cache_key(contents: bytes, options: Optional[Dict[str, Any]] = None) -> str:
     h = hashlib.sha256(contents)
+    h.update(CACHE_SCHEMA_VERSION.encode("utf-8"))
     if options:
         h.update(json.dumps(options, sort_keys=True, default=str).encode("utf-8"))
     return h.hexdigest()
 
+def _cache_entry_valid(hit: Dict[str, Any]) -> bool:
+    """Reject poisoned cache entries.
+
+    Entries written before error-propagation fixes can contain failures
+    (error key) or empty analyses (no description AND no tags) that would
+    otherwise be served forever. Treating them as misses re-analyzes the
+    file, so existing user caches self-heal on upgrade.
+    """
+    if not isinstance(hit, dict):
+        return False
+    if "error" in hit:
+        return False
+    if not hit.get("description") and not hit.get("tags"):
+        return False
+    return True
+
+
 def _get_cached(contents: bytes, options: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     key = _cache_key(contents, options)
-    return _analysis_cache.get(key)
+    hit = _analysis_cache.get(key)
+    if hit is not None and not _cache_entry_valid(hit):
+        del _analysis_cache[key]
+        hit = None
+    if hit is not None:
+        return hit
+    # Fall through to the persistent store; promote hits back to memory
+    hit = _db_get(key)
+    if hit is not None and not _cache_entry_valid(hit):
+        hit = None
+    if hit is not None:
+        _analysis_cache[key] = hit
+    return hit
 
 def _set_cached(contents: bytes, result: Dict[str, Any], options: Optional[Dict[str, Any]] = None) -> None:
+    # Never cache failures — a transient Ollama error must not become a
+    # permanent empty answer for this file.
+    if "error" in result:
+        return
     key = _cache_key(contents, options)
     if len(_analysis_cache) >= _CACHE_MAX_SIZE:
         # Evict oldest entry (simple: clear half)
@@ -107,9 +275,11 @@ def _set_cached(contents: bytes, result: Dict[str, Any], options: Optional[Dict[
         for k in keys[:len(keys)//2]:
             del _analysis_cache[k]
     _analysis_cache[key] = result
+    _db_set(key, result)
 
 def clear_cache() -> None:
     _analysis_cache.clear()
+    _db_clear()
     logger.info("Analysis cache cleared.")
 
 def clear_template_cache() -> None:
@@ -138,11 +308,19 @@ def load_json_template(path: Path) -> Dict[str, Any]:
 
 
 def render_prompt_from_template(
-    template: Dict[str, Any], rename_template: Optional[Dict[str, Any]] = None
+    template: Dict[str, Any],
+    rename_template: Optional[Dict[str, Any]] = None,
+    filename: Optional[str] = None,
 ) -> str:
+    global_instructions = template.get('globalInstructions', '').strip()
+    # The rename template's "<NAME>" placeholder must resolve to the actual
+    # original filename — the rename instructions (keep names/usernames from
+    # the original) are impossible to follow otherwise.
+    if filename:
+        global_instructions = global_instructions.replace("<NAME>", filename)
     lines = [
-        "You are an AI tagging assistant embedded inside Eagle MCP.",
-        f"GLOBAL INSTRUCTIONS: {template.get('globalInstructions', '').strip()}",
+        "You are an AI tagging assistant embedded inside the Eagle app.",
+        f"GLOBAL INSTRUCTIONS: {global_instructions}",
         "",
         "ANALYSIS RULES:",
     ]
@@ -150,10 +328,24 @@ def render_prompt_from_template(
         name = rule.get("name", "Rule")
         instruction = rule.get("instruction", "")
         lines.append(f"- {instruction}  (category: {name})")
+        tags_list = rule.get("tagsList") or []
+        if tags_list:
+            lines.append(
+                f"  Preferred {name.lower()} tags (use these exact terms whenever accurate): "
+                + ", ".join(str(t) for t in tags_list)
+            )
 
     if rename_template:
         lines.append("")
         lines.append("RENAMING GUIDELINES:")
+        # The rename template's own globalInstructions carry the "<NAME>"
+        # placeholder — without merging them here the model never learns the
+        # original filename and cannot keep names/usernames as instructed.
+        rename_globals = (rename_template.get("globalInstructions") or "").strip()
+        if rename_globals:
+            if filename:
+                rename_globals = rename_globals.replace("<NAME>", filename)
+            lines.append(rename_globals)
         for rule in rename_template.get("rules", []):
             if rule.get("type") == "name":
                 lines.append(f"- {rule.get('instruction', '')}")
@@ -171,14 +363,32 @@ def render_prompt_from_template(
         "For example, output 'black collar' NOT 'Subject: black collar', and 'portrait' NOT 'Genre: portrait'."
     )
     lines.append("")
-    lines.append("EXAMPLE OUTPUT FORMAT (follow this exactly):")
-    lines.append('{"description": "A person in a leather jacket under neon lights.",')
-    lines.append(' "subjects": ["leather jacket", "neon lights", "urban street", "night portrait"],')
-    lines.append(' "genre": ["street photography", "portrait"],')
-    lines.append(' "lighting": ["neon", "low key", "artificial"],')
-    lines.append(' "color_and_tone": ["high contrast", "cool", "vibrant"],')
-    lines.append(' "time_or_season": ["night"],')
-    lines.append(' "similar_artists": ["Brandon Woelfel", "Neon Dreams"]}')
+    # The output contract is derived from THIS template's own rule keys. The
+    # old hardcoded example showed photography keys (lighting, color_and_tone)
+    # even for audio/text/video prompts — inviting the model to emit keys it
+    # was never asked for and drop the ones it was.
+    example_keys = []
+    for rule in template.get("rules", []):
+        m = re.search(r"[Kk]ey(?:\s+must be)?\s*'([^']+)'", rule.get("instruction", ""))
+        if m:
+            example_keys.append(m.group(1))
+    if any(r.get("type") == "description" for r in template.get("rules", [])):
+        example_keys.insert(0, "description")
+    # A merged rename template means the model must also produce the new
+    # name — without naming the output key, nothing tells the model what
+    # field to write it to and suggested_name never appears in responses.
+    if rename_template and any(
+        r.get("type") == "name" for r in rename_template.get("rules", [])
+    ):
+        example_keys.append("suggested_name")
+    if example_keys:
+        lines.append("")
+        parts = [
+            f'"{k}": "..."' if k in ("description", "suggested_name") else f'"{k}": ["..."]'
+            for k in dict.fromkeys(example_keys)
+        ]
+        lines.append("OUTPUT FORMAT — a single JSON object with exactly these keys:")
+        lines.append("{" + ", ".join(parts) + "}")
     return "\n".join(lines)
 
 
@@ -328,9 +538,13 @@ class TagVerifier:
         out = []
         for t in tags:
             s = str(t).strip()
-            # Strip any "Word: " prefix first
-            s = re.sub(r"^[A-Za-z][A-Za-z\s]*\s*[:\-]\s*", "", s)
+            # Strip any "Word: " prefix first (colon, or spaced hyphen —
+            # never a bare hyphen, which belongs to compounds like "close-up")
+            s = re.sub(r"^[A-Za-z][A-Za-z\s]*?\s*(?::|\s-\s)\s*", "", s)
             s = s.lower()
+            # Fold accented characters to ASCII rather than deleting them
+            # ("café" -> "cafe", not "caf")
+            s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
             s = re.sub(r'[^a-z0-9\s\-/#]', '', s)
             s = re.sub(r'\s+', ' ', s)
             if s:
@@ -428,6 +642,11 @@ def determine_media_kind(filename: str, content_type: Optional[str]) -> str:
         return "audio"
     if suffix in TEXT_EXTENSIONS or (content_type and content_type.startswith("text/")):
         return "text"
+    if suffix in DOCUMENT_EXTENSIONS or content_type in (
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ):
+        return "document"
     return "unknown"
 
 
@@ -501,7 +720,13 @@ class Config:
     def __init__(self) -> None:
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/api")
         self.ollama_base_url = base_url
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3-vl:8b")
+        # The instruct variant, not the bare tag: qwen3-vl:8b is the
+        # thinking-trained variant which burns 2k-8k+ tokens per request on
+        # unsuppressible hidden reasoning (think:false cannot untrain it),
+        # intermittently exhausting the output budget and producing empty
+        # responses. The instruct variant answers directly — measured 14x
+        # fewer output tokens for identical extraction quality.
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3-vl:8b-instruct")
         self.eagle_library_path = os.getenv("EAGLE_LIBRARY_PATH")
         self.photography_template_path = Path(
             os.getenv("PHOTOGRAPHY_TEMPLATE", "templates/photography_template")
@@ -569,86 +794,176 @@ class OllamaClient:
             "model": active_model,
             "stream": False,
             "format": "json",
+            # Thinking-capable models (qwen3-vl, qwen3.x) burn their generation
+            # budget on hidden reasoning; combined with format=json this can
+            # leave zero tokens for actual content — empty responses that fail
+            # JSON parsing. Thinking adds nothing for structured extraction.
+            "think": os.getenv("OLLAMA_THINK", "false").lower() == "true",
             "messages": [
                 {"role": "system", "content": prompt},
                 user_payload,
             ],
             "options": {
-                "temperature": 0.1,
-                "num_ctx": 4096,  # Increased from Ollama default 2048
+                "temperature": float(os.getenv("OLLAMA_TEMPERATURE", "0.1")),
+                # Multi-frame video analysis sends several images; each consumes
+                # vision tokens, and truncated output breaks JSON parsing.
+                # Input (prompt + document text + vision tokens) plus worst-case
+                # thinking burn can total 10k+ tokens — at 8192 the window
+                # itself runs out before content starts, no matter how large
+                # num_predict is. 16k covers dense documents with headroom;
+                # qwen3-vl's native context is far larger.
+                "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "16384")),
+                # Thinking models can burn 1500-2500+ tokens on hidden
+                # reasoning before content starts — and the think/disable
+                # flag is not honored by all model templates. The budget must
+                # cover worst-case reasoning PLUS the JSON payload or content
+                # is truncated to nothing. Headroom is free: the cap only
+                # binds when generation actually runs long.
+                "num_predict": int(os.getenv("OLLAMA_NUM_PREDICT", "8192")),
             },
         }
 
-        try:
-            logger.info(
-                "Sending request to Ollama at %s (model: %s)...",
-                url,
-                active_model,
-            )
-            # Aligned with Ollama defaults: NUM_PARALLEL=1 means sequential processing
-            # 120s timeout allows for slower vision model inference on large images
-            response = requests.post(url, json=payload, timeout=120)
-
-            if response.status_code != 200:
-                # Handle specific Ollama error codes for better client retry logic
-                if response.status_code == 503:
-                    logger.warning("Ollama queue full (503): %s", response.text)
-                    return {
-                        "error": "Ollama queue full (503) - retry later",
-                        "retryable": True,
-                        "status": 503,
-                    }
-                elif response.status_code == 504:
-                    logger.warning("Ollama timeout (504): %s", response.text)
-                    return {
-                        "error": "Ollama timeout (504) - retry later",
-                        "retryable": True,
-                        "status": 504,
-                    }
-                else:
-                    logger.error("Ollama Error %s: %s", response.status_code, response.text)
-                    return {
-                        "error": f"Ollama HTTP {response.status_code}",
-                        "raw": response.text,
-                    }
-
-            result = response.json()
-            content = result.get("message", {}).get("content", "")
-
+        # Empty or unparseable output is usually transient (thinking-model
+        # budget exhaustion, sampling degeneracy), so retry once with a small
+        # temperature bump to break deterministic repetition.
+        max_attempts = 2
+        last_content = ""
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                payload["options"]["temperature"] = min(
+                    1.0, payload["options"]["temperature"] + 0.2
+                )
+                logger.info("Retrying Ollama request (attempt %d)...", attempt + 1)
             try:
-                data = json.loads(content)
-                logger.info("Ollama raw response keys: %s", list(data.keys()))
-                return data
-            except json.JSONDecodeError:
-                logger.error("Failed to parse JSON from Ollama. Raw: %s", content[:500])
-                return {"error": "Invalid JSON response", "raw": content}
+                logger.info(
+                    "Sending request to Ollama at %s (model: %s)...",
+                    url,
+                    active_model,
+                )
+                # Aligned with Ollama defaults: NUM_PARALLEL=1 means sequential processing
+                # 120s timeout allows for slower vision model inference on large images
+                response = requests.post(url, json=payload, timeout=300)
 
-        except requests.exceptions.Timeout:
-            logger.error("Ollama request timed out after 120s")
-            return {
-                "error": "Request timeout (120s) - Ollama may be busy",
-                "retryable": True,
-                "status": 504,
-            }
-        except requests.exceptions.ConnectionError as e:
-            logger.error(f"Ollama connection error: {e}")
-            return {
-                "error": f"Connection error - Ollama may not be running: {e}",
-                "retryable": False,
-            }
-        except Exception as e:
-            logger.error("Ollama inference failed: %s", e)
-            return {"error": str(e)}
+                if response.status_code != 200:
+                    # Handle specific Ollama error codes for better client retry logic
+                    if response.status_code == 503:
+                        logger.warning("Ollama queue full (503): %s", response.text)
+                        return {
+                            "error": "Ollama queue full (503) - retry later",
+                            "retryable": True,
+                            "status": 503,
+                        }
+                    elif response.status_code == 504:
+                        logger.warning("Ollama timeout (504): %s", response.text)
+                        return {
+                            "error": "Ollama timeout (504) - retry later",
+                            "retryable": True,
+                            "status": 504,
+                        }
+                    else:
+                        logger.error("Ollama Error %s: %s", response.status_code, response.text)
+                        return {
+                            "error": f"Ollama HTTP {response.status_code}",
+                            "raw": response.text,
+                        }
+
+                result = response.json()
+                content = result.get("message", {}).get("content", "") or ""
+                # Some model/ollama combinations inline reasoning as
+                # <think>...</think> inside content instead of using the
+                # separate thinking field — strip it before JSON parsing.
+                if "<think>" in content:
+                    # Complete blocks first, then any unclosed trailing block
+                    # (truncated reasoning — a no-op when none exists).
+                    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+                    content = re.sub(r"<think>.*$", "", content, flags=re.DOTALL).strip()
+                last_content = content
+
+                try:
+                    data = json.loads(content)
+                    if not data:
+                        raise json.JSONDecodeError("empty JSON object", content, 0)
+                    logger.info("Ollama raw response keys: %s", list(data.keys()))
+                    return data
+                except json.JSONDecodeError:
+                    # Upstream ollama parser bug (#20445): the qwen3-vl parser
+                    # starts in thinking state regardless of think=false, so a
+                    # plain (non-reasoning) answer can be misfiled entirely
+                    # into the thinking field with content left empty. Recover
+                    # by scanning thinking for a JSON object before retrying.
+                    thinking = result.get("message", {}).get("thinking", "") or ""
+                    recovered = None
+                    if thinking:
+                        start = thinking.find("{")
+                        end = thinking.rfind("}")
+                        if start != -1 and end > start:
+                            try:
+                                candidate = json.loads(thinking[start:end + 1])
+                                if isinstance(candidate, dict) and candidate:
+                                    recovered = candidate
+                            except json.JSONDecodeError:
+                                recovered = None
+                    if recovered is not None:
+                        logger.info(
+                            "Recovered analysis from thinking field (ollama parser misclassification)"
+                        )
+                        return recovered
+                    logger.warning(
+                        "Failed to parse JSON from Ollama (attempt %d/%d). Raw: %s",
+                        attempt + 1,
+                        max_attempts,
+                        content[:300],
+                    )
+                    continue
+
+            except requests.exceptions.Timeout:
+                logger.error("Ollama request timed out after 300s")
+                return {
+                    "error": "Request timeout (300s) - Ollama may be busy",
+                    "retryable": True,
+                    "status": 504,
+                }
+            except requests.exceptions.ConnectionError as e:
+                logger.error(f"Ollama connection error: {e}")
+                return {
+                    "error": f"Connection error - Ollama may not be running: {e}",
+                    "retryable": False,
+                }
+            except Exception as e:
+                logger.error("Ollama inference failed: %s", e)
+                return {"error": str(e)}
+
+        logger.error("Ollama produced no parseable JSON after %d attempts", max_attempts)
+        return {
+            "error": "Invalid JSON response after retries",
+            "raw": last_content[:500],
+            "retryable": True,
+        }
 
     def analyze_image(
-        self, image: Image.Image, prompt: str, model: Optional[str] = None
+        self, image: Image.Image, prompt: str, model: Optional[str] = None,
+        filename: Optional[str] = None,
     ) -> Dict[str, Any]:
-        buffered = BytesIO()
-        image.save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+        user_text = "Analyze this image."
+        if filename:
+            user_text += f" The original filename is '{filename}' (without extension)."
+        return self.analyze_images([image], prompt, user_text=user_text, model=model)
+
+    def analyze_images(
+        self,
+        images: List[Image.Image],
+        prompt: str,
+        user_text: str = "Analyze these images.",
+        model: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        encoded = []
+        for image in images:
+            buffered = BytesIO()
+            image.save(buffered, format="JPEG")
+            encoded.append(base64.b64encode(buffered.getvalue()).decode("utf-8"))
         return self._invoke_chat(
             prompt,
-            {"role": "user", "content": "Analyze this image.", "images": [img_str]},
+            {"role": "user", "content": user_text, "images": encoded},
             model=model,
         )
 
@@ -721,15 +1036,37 @@ class LocalCuraApp:
         )
         verify_tags = opts.get("verify_tags", True)
         max_tags = int(opts.get("max_tags") or os.getenv("MAX_TAGS", "30"))
+        nsfw_detection = opts.get("nsfw_detection", True)
+        aesthetic_scoring = opts.get(
+            "aesthetic_scoring",
+            os.getenv("AESTHETIC_SCORING", "true").lower() == "true",
+        )
         cache_opts = {
             "model": model_override or self.cfg.ollama_model,
             "extract_metadata": extract_metadata,
             "extract_colors": extract_colors,
             "verify_tags": verify_tags,
             "max_tags": max_tags,
+            "aesthetic_scoring": aesthetic_scoring,
+            # backstop results must never be served from pre-backstop cache entries
+            "nsfw_backstop": nsfw_detection,
         }
 
         media_kind = determine_media_kind(filename or "", content_type)
+
+        # Library vocabulary the frontend learns over time; a soft preference,
+        # deliberately excluded from the cache key so vocab drift doesn't
+        # invalidate cached analyses.
+        preferred_tags = [str(t) for t in (opts.get("preferred_tags") or [])][:50]
+
+        def with_vocabulary(base_prompt: str) -> str:
+            if not preferred_tags:
+                return base_prompt
+            return base_prompt + (
+                "\n\nEXISTING LIBRARY VOCABULARY: The user's library already uses "
+                "these tags. Prefer these exact terms over synonyms whenever they "
+                "accurately apply: " + ", ".join(preferred_tags)
+            )
 
         # Check cache (skip for text since contents may vary by read mode)
         if media_kind != "text":
@@ -754,7 +1091,7 @@ class LocalCuraApp:
                 "retryable": False,
             }
         
-        prompt = self._build_prompt(media_kind)
+        prompt = with_vocabulary(self._build_prompt(media_kind, filename))
 
         if media_kind == "image":
             try:
@@ -778,9 +1115,13 @@ class LocalCuraApp:
                         except:
                             pass
                 
-                analysis = self.client.analyze_image(image, prompt, model=model_override)
+                analysis = self.client.analyze_image(image, prompt, model=model_override, filename=Path(filename).stem)
                 result = self._format_result(filename, analysis, media_kind)
-                
+
+                # Measured CLIP aesthetic score overrides the LLM's invented one
+                if aesthetic_scoring:
+                    self._apply_real_aesthetic(result, [image])
+
                 # Extract color palette
                 if extract_colors:
                     cv = ColorExtractor(n_dominant=5)
@@ -803,6 +1144,8 @@ class LocalCuraApp:
                 if "verified_tags" in result and isinstance(result["verified_tags"], dict):
                     cleaned = result["verified_tags"].get("cleaned", [])
                     result["verified_tags"]["cleaned"] = sanitize_tags(cleaned)[:max_tags]
+                if nsfw_detection:
+                    self._apply_nsfw_backstop(result, [image])
                 _set_cached(contents, result, cache_opts)
                 return result
             except Exception as e:
@@ -823,6 +1166,63 @@ class LocalCuraApp:
             _set_cached(contents, result, cache_opts)
             return result
 
+        if media_kind == "document":
+            if extract_document is None:
+                return {
+                    "file": filename,
+                    "media_kind": media_kind,
+                    "error": "Document processing requires pypdfium2 and python-docx",
+                    "retryable": False,
+                }
+            try:
+                extracted = extract_document(filename, contents)
+                if "error" in extracted:
+                    return {
+                        "file": filename,
+                        "media_kind": media_kind,
+                        "error": extracted["error"],
+                        "retryable": False,
+                    }
+
+                if is_text_rich(extracted):
+                    # Text-rich document: analyze the extracted text
+                    text_payload = extracted["text"][:MAX_TEXT_CHARS]
+                    if len(extracted["text"]) > MAX_TEXT_CHARS:
+                        text_payload += "\n\n[Truncated for analysis]"
+                    doc_prompt = with_vocabulary(self._build_prompt("text", filename))
+                    analysis = self.client.analyze_text(text_payload, doc_prompt, model=model_override)
+                    result = self._format_result(filename, analysis, media_kind)
+                    result["extraction"] = "text"
+                elif extracted.get("first_page_image") is not None:
+                    # Scanned/visual PDF: analyze a render of the first page
+                    doc_prompt = with_vocabulary(self._build_prompt("image", filename))
+                    image = compress_image_if_needed(extracted["first_page_image"])
+                    analysis = self.client.analyze_image(image, doc_prompt, model=model_override, filename=Path(filename).stem)
+                    result = self._format_result(filename, analysis, media_kind)
+                    result["extraction"] = "visual"
+                else:
+                    return {
+                        "file": filename,
+                        "media_kind": media_kind,
+                        "error": "Document has no extractable text or renderable pages",
+                        "retryable": False,
+                    }
+
+                if extracted.get("pages"):
+                    result["pages"] = extracted["pages"]
+                if "tags" in result and isinstance(result["tags"], list):
+                    result["tags"] = sanitize_tags(result["tags"])[:max_tags]
+                _set_cached(contents, result, cache_opts)
+                return result
+            except Exception as e:
+                logger.error("Error processing document %s: %s", filename, e)
+                return {
+                    "file": filename,
+                    "media_kind": media_kind,
+                    "error": f"Document processing failed: {str(e)}",
+                    "retryable": False,
+                }
+
         if media_kind == "video":
             if not HAVE_CV2:
                 return {
@@ -842,22 +1242,44 @@ class LocalCuraApp:
                         "retryable": False,
                     }
                 
-                # Analyze each frame and aggregate results
-                all_analyses = []
-                for i, frame in enumerate(frames):
-                    logger.info("Analyzing video frame %d/%d for %s", i+1, len(frames), filename)
-                    frame = compress_image_if_needed(frame)
-                    analysis = self.client.analyze_image(frame, prompt, model=model_override)
-                    all_analyses.append(analysis)
-                
-                # Merge analyses from all frames
-                merged_analysis = self._merge_video_analyses(all_analyses)
-                result = self._format_result(filename, merged_analysis, media_kind)
+                # Analyze all frames in one multi-image call (Ollama accepts
+                # multiple images per message) — ~5x faster than per-frame calls.
+                frames = [compress_image_if_needed(f) for f in frames]
+                user_text = (
+                    f"These are {len(frames)} frames sampled in chronological order "
+                    "from a single video. Analyze the video as a whole based on all frames."
+                )
+                analysis = self.client.analyze_images(
+                    frames,
+                    prompt,
+                    user_text=user_text + f" The original filename is '{Path(filename).stem}' (without extension).",
+                    model=model_override,
+                )
+
+                if "error" in analysis:
+                    # Fall back to per-frame analysis for models/endpoints that
+                    # reject multi-image messages.
+                    logger.info(
+                        "Multi-frame analysis failed for %s (%s); falling back to per-frame",
+                        filename, analysis.get("error"),
+                    )
+                    all_analyses = []
+                    for i, frame in enumerate(frames):
+                        logger.info("Analyzing video frame %d/%d for %s", i+1, len(frames), filename)
+                        frame_analysis = self.client.analyze_image(frame, prompt, model=model_override, filename=Path(filename).stem)
+                        all_analyses.append(frame_analysis)
+                    analysis = self._merge_video_analyses(all_analyses)
+
+                result = self._format_result(filename, analysis, media_kind)
+                if aesthetic_scoring:
+                    self._apply_real_aesthetic(result, frames)
+                if nsfw_detection:
+                    self._apply_nsfw_backstop(result, frames)
                 if "tags" in result and isinstance(result["tags"], list):
                     result["tags"] = sanitize_tags(result["tags"])[:max_tags]
                 _set_cached(contents, result, cache_opts)
                 return result
-                
+
             except Exception as e:
                 logger.error("Error processing video %s: %s", filename, e)
                 return {
@@ -871,10 +1293,25 @@ class LocalCuraApp:
             try:
                 audio_info = extract_audio_metadata(filename, contents)
                 text_payload = audio_info["text"]
-                prompt = self._build_prompt(media_kind)
+
+                # Signal-level analysis: measured tempo/key/loudness/brightness
+                # give the LLM real evidence instead of filename numerology.
+                signal_result = None
+                if analyze_audio_bytes is not None:
+                    signal_result = analyze_audio_bytes(contents)
+                    if signal_result and "summary" in signal_result:
+                        text_payload += (
+                            "\n\nMeasured signal-level analysis "
+                            "(these are real measurements — trust them over inference):\n"
+                            + signal_result["summary"]
+                        )
+
+                prompt = with_vocabulary(self._build_prompt(media_kind, filename))
                 analysis = self.client.analyze_text(text_payload, prompt, model=model_override)
                 result = self._format_result(filename, analysis, media_kind)
                 result["audio_metadata"] = audio_info["metadata"]
+                if signal_result and "features" in signal_result:
+                    result["audio_features"] = signal_result["features"]
                 if "tags" in result and isinstance(result["tags"], list):
                     result["tags"] = sanitize_tags(result["tags"])[:max_tags]
                 _set_cached(contents, result, cache_opts)
@@ -897,15 +1334,51 @@ class LocalCuraApp:
         _set_cached(contents, result)
         return result
 
-    def _build_prompt(self, media_kind: str) -> str:
+    def _apply_nsfw_backstop(self, result, frames):
+        """Inject the 'nsfw' tag when the dedicated classifier fires confidently,
+        even if the VLM missed it. Recall backstop so downstream folder rules
+        keyed on the tag stay reliable."""
+        if nsfw_classifier is None or "tags" not in result:
+            return
+        verdict = nsfw_classifier.classify_frames(frames)
+        if not verdict:
+            return
+        result["nsfw"] = verdict
+        if verdict["is_nsfw"] and "nsfw" not in result["tags"]:
+            result["tags"].append("nsfw")
+            logger.info(
+                "NSFW backstop fired for %s (score %.3f)",
+                result.get("file", "?"), verdict["score"],
+            )
+
+
+    def _apply_real_aesthetic(self, result: Dict[str, Any], images: List[Image.Image]) -> None:
+        """Replace the LLM-invented aesthetic score with the measured CLIP one.
+
+        Only applies when the scorer loads successfully; otherwise the
+        LLM-reported score stands and the source stays 'llm'.
+        """
+        if get_scorer is None or not images:
+            return
+        try:
+            scorer = get_scorer()
+            scores = scorer.score_batch(images)
+            if scores:
+                result["aesthetic"] = round(sum(scores) / len(scores), 1)
+                result["aesthetic_source"] = "clip"
+        except Exception as e:
+            logger.warning("Aesthetic scoring skipped: %s", e)
+
+    def _build_prompt(self, media_kind: str, filename: Optional[str] = None) -> str:
+        stem = Path(filename).stem if filename else None
         if media_kind == "text":
-            return render_prompt_from_template(self.text_template)
+            return render_prompt_from_template(self.text_template, self.rename_template, filename=stem)
         if media_kind == "audio":
-            return render_prompt_from_template(self.audio_template)
+            return render_prompt_from_template(self.audio_template, self.rename_template, filename=stem)
         if media_kind == "video":
-            return render_prompt_from_template(self.video_template, self.rename_template)
+            return render_prompt_from_template(self.video_template, self.rename_template, filename=stem)
         return render_prompt_from_template(
-            self.photography_template, self.rename_template
+            self.photography_template, self.rename_template, filename=stem
         )
 
     def _merge_video_analyses(self, analyses: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -976,6 +1449,20 @@ class LocalCuraApp:
     def _format_result(
         self, filename: str, analysis: Dict[str, Any], media_kind: str
     ) -> Dict[str, Any]:
+        # An analysis-level failure must surface as a top-level error so batch
+        # accounting is honest — otherwise the item is silently "processed"
+        # with empty tags and the user never knows nothing was written.
+        if "error" in analysis:
+            err = {
+                "file": filename,
+                "media_kind": media_kind,
+                "error": analysis["error"],
+            }
+            if analysis.get("retryable"):
+                err["retryable"] = True
+            if analysis.get("status"):
+                err["status"] = analysis["status"]
+            return err
         normalized = self._normalize_analysis(analysis)
         tags = self._extract_tags(normalized)
 
@@ -1000,6 +1487,7 @@ class LocalCuraApp:
             "suggested_name": normalized.get("suggested_name"),
             "description": normalized.get("description") or normalized.get("synopsis"),
             "aesthetic": round(aesthetic, 1),
+            "aesthetic_source": "llm",
         }
 
     @staticmethod
@@ -1088,8 +1576,11 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
         r"^color_and_tone\s*[:\-]\s*",
         r"^time_or_season\s*[:\-]\s*",
     ]
-    # Catch-all: any word followed by colon at start
-    CATCH_ALL = r"^[A-Za-z][A-Za-z\s]*\s*[:\-]\s*"
+    # Catch-all: any word chain (incl. slash-chained categories like
+    # "Genre/Lighting: x") followed by a colon, or a spaced hyphen
+    # ("Genre - rock"). A bare hyphen is NOT a delimiter — hyphenated
+    # compounds like "close-up" and "pour-over" are legitimate tags.
+    CATCH_ALL = r"^[A-Za-z][A-Za-z\s/]*?\s*(?::|\s-\s)\s*"
     
     out = []
     for tag in tag_list:
@@ -1103,7 +1594,18 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
             tag = re.sub(pattern, "", tag, flags=re.IGNORECASE)
         # Catch-all for any remaining "Word: " prefix
         tag = re.sub(CATCH_ALL, "", tag)
+        # VLM hedging qualifiers — "(implied)", "(partially visible)" — are
+        # noise in a keyword vocabulary; strip them so 'clouds (implied)'
+        # dedupes into plain 'clouds'. Before dedupe, so variants collapse.
+        tag = re.sub(r"\s*\([^)]*\)", "", tag)
         tag = tag.strip()
+        # Uniform case + ASCII folding across all media paths — the verifier
+        # only runs on the image path, so without this document/audio tags
+        # kept mixed case while image tags were lowercased. Done after prefix
+        # stripping so case-fixing cannot interfere with prefix detection,
+        # and before dedupe so "AI" and "ai" collapse to one tag.
+        tag = unicodedata.normalize("NFKD", tag).encode("ascii", "ignore").decode("ascii")
+        tag = tag.lower().strip()
         if tag and tag not in out:
             out.append(tag)
         elif original != tag:
@@ -1117,12 +1619,29 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
 
 app_instance = LocalCuraApp()
 
-# Clear ALL caches on startup to ensure fresh results
-clear_cache()
-clear_template_cache()
+# NOTE: the analysis cache intentionally survives restarts (SQLite-backed).
+# Use POST /cache/clear to invalidate it explicitly.
 
-# Create FastAPI app
-app = FastAPI(title="LocalCura qwen3-vl")
+# Create FastAPI app — lifespan prewarms the aesthetic scorer in a daemon
+# thread so first-time weight downloads never block a user request.
+
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if get_scorer is not None and os.getenv("AESTHETIC_SCORING", "true").lower() == "true":
+        def _warm() -> None:
+            try:
+                scorer = get_scorer()
+                scorer.available()  # triggers the lazy load (~900 MB first time)
+            except Exception as e:
+                logger.warning("Aesthetic scorer prewarm failed: %s", e)
+
+        threading.Thread(target=_warm, daemon=True, name="aesthetic-prewarm").start()
+    yield
+
+
+app = FastAPI(title="LocalCura qwen3-vl", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1159,7 +1678,14 @@ async def api_key_check(request, call_next):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": app_instance.cfg.ollama_model}
+    return {
+        "status": "ok",
+        "model": app_instance.cfg.ollama_model,
+        "server_version": SERVER_VERSION,
+        "instance_id": SERVER_INSTANCE_ID,
+        "pid": os.getpid(),
+        "started_at": SERVER_STARTED_AT,
+    }
 
 
 @app.get("/cache/stats")
@@ -1167,6 +1693,8 @@ def cache_stats():
     return {
         "cached_entries": len(_analysis_cache),
         "max_size": _CACHE_MAX_SIZE,
+        "persistent_entries": _db_count(),
+        "persistent_max_rows": _CACHE_DB_MAX_ROWS,
     }
 
 
@@ -1174,6 +1702,69 @@ def cache_stats():
 def cache_clear():
     clear_cache()
     return {"status": "cleared"}
+
+
+class SetModelRequest(BaseModel):
+    model: str
+
+
+@app.post("/set_model")
+def set_model(req: SetModelRequest):
+    """Hot-swap the active Ollama model without restarting the server.
+
+    Ported from unified-eagle-tagger. The Config object is shared by
+    reference with the OllamaClient, so one mutation propagates everywhere.
+    """
+    if not req.model or not req.model.strip():
+        raise HTTPException(status_code=400, detail="model name is required")
+    new_model = req.model.strip()
+    old_model = app_instance.cfg.ollama_model
+    if new_model == old_model:
+        return {"ok": True, "previous": old_model, "current": new_model, "changed": False}
+    # Verify the model exists in Ollama before committing
+    base = app_instance.cfg.ollama_base_url.rstrip("/").removesuffix("/api")
+    try:
+        resp = requests.get(f"{base}/api/tags", timeout=5)
+        installed = [m.get("name", "") for m in resp.json().get("models", [])]
+        # ollama accepts both 'name' and 'name:latest' spellings
+        if new_model not in installed and f"{new_model}:latest" not in installed:
+            raise HTTPException(
+                status_code=404,
+                detail=f"model '{new_model}' is not installed in Ollama",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass  # ollama unreachable — allow the swap anyway, errors surface at inference
+    app_instance.cfg.ollama_model = new_model
+    logger.info("Model switched: %s -> %s", old_model, new_model)
+    return {"ok": True, "previous": old_model, "current": new_model, "changed": True}
+
+
+@app.get("/capabilities")
+def get_capabilities():
+    """Feature availability map so the UI can adapt instead of failing.
+
+    Ported from unified-eagle-tagger's design; reports localcura features.
+    """
+    return {
+        "server_version": SERVER_VERSION,
+        "model": app_instance.cfg.ollama_model,
+        "features": {
+            "images": True,
+            "video": True,
+            "audio": True,
+            "documents": True,
+            "similarity_grouping": True,
+            "aesthetic_scoring": True,
+            "color_palette": True,
+            "comfyui_metadata": True,
+            "rename": True,
+            "batch_by_paths": True,
+            "response_cache": True,
+            "hot_model_swap": True,
+        },
+    }
 
 
 @app.get("/models")
@@ -1185,12 +1776,30 @@ def list_models():
         resp.raise_for_status()
         raw = resp.json().get("models", [])
         models = []
+        seen_digests = set()
         for m in raw:
             name = m.get("name", "")
+            digest = m.get("digest", "")
+            # same underlying blob tagged multiple times — keep first spelling only
+            if digest and digest in seen_digests:
+                continue
+            if digest:
+                seen_digests.add(digest)
             size = m.get("size", 0)
             size_gb = round(size / (1024 ** 3), 2) if size else 0
-            # Heuristic: vision models usually have 'vl' or vision-related names
-            is_vision = any(k in name.lower() for k in ['vl', 'vision', 'llava', 'bakllava', 'moondream', 'cogvlm'])
+            # Authoritative: Ollama /api/show reports a capabilities list that
+            # includes 'vision' for VLMs of any architecture (ported from
+            # unified-eagle-tagger). Name heuristic is only a fallback.
+            is_vision = None
+            try:
+                show = requests.post(f"{base}/api/show", json={"name": name}, timeout=3)
+                if show.status_code == 200:
+                    caps = [c.lower() for c in (show.json().get("capabilities") or [])]
+                    is_vision = "vision" in caps
+            except Exception:
+                pass
+            if is_vision is None:
+                is_vision = any(k in name.lower() for k in ['vl', 'vision', 'llava', 'bakllava', 'moondream', 'cogvlm'])
             models.append({
                 "name": name,
                 "size_gb": size_gb,
@@ -1198,10 +1807,18 @@ def list_models():
                 "modified": m.get("modified_at", ""),
             })
         models.sort(key=lambda x: x["size_gb"], reverse=True)
+        installed_names = [m["name"] for m in models]
+        default_model = app_instance.cfg.ollama_model
+        if default_model in installed_names:
+            recommended = default_model
+        elif f"{default_model}:latest" in installed_names:
+            recommended = f"{default_model}:latest"
+        else:
+            recommended = next((m["name"] for m in models if m["vision"]), None)
         return {
             "models": models,
-            "recommended": next((m["name"] for m in models if m["vision"]), None),
-            "current": app_instance.cfg.ollama_model,
+            "recommended": recommended,
+            "current": default_model,
         }
     except Exception as e:
         return {"error": str(e), "models": []}
@@ -1222,7 +1839,7 @@ def process(
 
 
 @app.post("/process/batch")
-async def process_batch(files: List[UploadFile] = File(...)):
+def process_batch(files: List[UploadFile] = File(...)):
     """Process multiple files in one request."""
     results = []
     errors = []
@@ -1238,14 +1855,14 @@ async def process_batch(files: List[UploadFile] = File(...)):
             results.append({"file": file.filename, "error": str(e)})
     return {
         "total": len(files),
-        "processed": len(results),
+        "processed": sum(1 for r in results if "error" not in r),
         "errors": errors,
         "results": results,
     }
 
 
 @app.post("/process/batch/paths")
-async def process_batch_paths(payload: Dict[str, Any]):
+def process_batch_paths(payload: Dict[str, Any]):
     """Process files by their local file paths."""
     paths = payload.get("paths", [])
     options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
@@ -1273,7 +1890,7 @@ async def process_batch_paths(payload: Dict[str, Any]):
 
     return {
         "total": len(paths),
-        "processed": len(results),
+        "processed": sum(1 for r in results if "error" not in r),
         "errors": errors,
         "results": results,
     }
@@ -1287,7 +1904,8 @@ def compute_perceptual_hash(image: Image.Image, hash_size: int = 8) -> int:
     """Compute average hash (aHash) for image similarity comparison."""
     # Resize to hash_size x hash_size and convert to grayscale
     small = image.convert('L').resize((hash_size, hash_size), Image.LANCZOS)
-    pixels = list(small.getdata())
+    # tobytes() is stable across Pillow versions — getdata() is deprecated in 13
+    pixels = list(small.tobytes())
     avg = sum(pixels) / len(pixels)
     # Create hash: 1 if pixel > average, else 0
     bits = ''.join('1' if p > avg else '0' for p in pixels)
@@ -1332,41 +1950,156 @@ async def group_similar_images(files: List[UploadFile] = File(...), threshold: i
             logger.error("Failed to hash %s: %s", file.filename, e)
             hashes.append({"filename": file.filename, "hash": None, "error": str(e)})
     
-    # Group similar images
+    return _build_group_response(hashes, threshold, len(files))
+
+
+def _group_hashes(hashes: List[Dict[str, Any]], threshold: int) -> List[Dict[str, Any]]:
+    """Group hash entries by Hamming distance. Entries with hash=None are skipped."""
     groups = []
     used = set()
-    
+
     for i, h1 in enumerate(hashes):
         if i in used or h1.get("hash") is None:
             continue
-        
+
         group = [i]
         used.add(i)
-        
+
         for j, h2 in enumerate(hashes[i+1:], start=i+1):
             if j in used or h2.get("hash") is None:
                 continue
-            
+
             distance = hamming_distance(h1["hash"], h2["hash"])
             if distance <= threshold:
                 group.append(j)
                 used.add(j)
-        
+
         if len(group) > 1:
             groups.append({
                 "indices": group,
                 "filenames": [hashes[idx]["filename"] for idx in group],
                 "representative": group[0]  # First image as representative
             })
-    
+    return groups
+
+
+def _build_group_response(hashes: List[Dict[str, Any]], threshold: int, total: int) -> Dict[str, Any]:
+    groups = _group_hashes(hashes, threshold)
     return {
         "groups": groups,
         "hashes": hashes,
         "threshold": threshold,
-        "total_processed": len(files),
+        "total_processed": total,
         "similar_groups_found": len(groups),
         "potential_savings": sum(len(g["indices"]) - 1 for g in groups)
     }
+
+
+
+def _group_embeddings(entries: List[Dict[str, Any]], cosine_threshold: float) -> List[Dict[str, Any]]:
+    """Group entries by CLIP-embedding cosine similarity.
+
+    Entries carry unit-normalized embeddings; semantic near-duplicates
+    (same scene, different crop/grade/compression) cluster far better
+    than pixel-hash comparison. Entries with embedding=None are skipped.
+    """
+    groups = []
+    used = set()
+
+    def _cos(a, b):
+        return sum(x * y for x, y in zip(a, b))  # unit-normalized: dot == cosine
+
+    for i, e1 in enumerate(entries):
+        if i in used or e1.get("embedding") is None:
+            continue
+        group = [i]
+        used.add(i)
+        for j, e2 in enumerate(entries[i + 1:], start=i + 1):
+            if j in used or e2.get("embedding") is None:
+                continue
+            if _cos(e1["embedding"], e2["embedding"]) >= cosine_threshold:
+                group.append(j)
+                used.add(j)
+        if len(group) > 1:
+            groups.append({
+                "indices": group,
+                "filenames": [entries[idx]["filename"] for idx in group],
+                "representative": group[0],
+            })
+    return groups
+
+
+@app.post("/similarity/group/paths")
+async def group_similar_images_by_paths(payload: Dict[str, Any]):
+    """
+    Group visually similar images by local file paths — no upload overhead.
+
+    Body: {"paths": [...], "threshold": 8}
+    Returns the same shape as /similarity/group, with indices into the paths array.
+    """
+    paths = payload.get("paths", [])
+    threshold = int(payload.get("threshold", 8) or 8)
+    cosine_threshold = float(payload.get("cosine_threshold", 0.92) or 0.92)
+
+    images = []
+    entries = []
+    for p in paths:
+        filename = Path(p).name
+        try:
+            image = Image.open(p).convert("RGB")
+            images.append(image)
+            entries.append({"filename": filename, "image": image})
+        except Exception as e:
+            logger.error("Failed to load %s: %s", p, e)
+            images.append(None)
+            entries.append({"filename": filename, "image": None, "error": str(e)})
+
+    # Preferred path: CLIP embeddings (semantic near-duplicates). Only when
+    # the scorer is loaded; otherwise fall back to aHash pixel comparison.
+    embeddings = None
+    if get_scorer is not None:
+        try:
+            scorer = get_scorer()
+            valid = [e["image"] for e in entries if e["image"] is not None]
+            if valid:
+                emb_list = scorer.embed_batch(valid)
+                if emb_list is not None:
+                    embeddings = {}
+                    it = iter(emb_list)
+                    for idx, e in enumerate(entries):
+                        if e["image"] is not None:
+                            embeddings[idx] = next(it)
+        except Exception as e:
+            logger.warning("Embedding similarity unavailable, using aHash: %s", e)
+
+    if embeddings:
+        for idx, e in enumerate(entries):
+            e["embedding"] = embeddings.get(idx)
+            e.pop("image", None)
+        groups = _group_embeddings(entries, cosine_threshold)
+        return {
+            "groups": groups,
+            "threshold": cosine_threshold,
+            "method": "clip-embedding",
+            "total_processed": len(paths),
+            "similar_groups_found": len(groups),
+            "potential_savings": sum(len(g["indices"]) - 1 for g in groups),
+        }
+
+    hashes = []
+    for e in entries:
+        img = e.pop("image", None)
+        if img is not None:
+            img_hash = compute_perceptual_hash(img)
+            hashes.append({
+                "filename": e["filename"],
+                "hash": img_hash,
+                "hash_hex": f"{img_hash:016x}"
+            })
+        else:
+            hashes.append({"filename": e["filename"], "hash": None, "error": e.get("error")})
+
+    return _build_group_response(hashes, threshold, len(paths))
 
 
 @app.get("/similarity/hash")
@@ -1387,7 +2120,7 @@ def get_image_hash(file_path: str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--file", type=str, help="Path to image file")
-    parser.add_argument("--port", type=int, default=8000, help="Port to run server on")
+    parser.add_argument("--port", type=int, default=8005, help="Port to run server on")
     parser.add_argument(
         "--start-server", action="store_true", help="Start the API server"
     )
@@ -1398,7 +2131,9 @@ def main():
     if args.start_server:
         import uvicorn
 
-        uvicorn.run(app, host="0.0.0.0", port=args.port)
+        # Bind localhost only: the plugin and server always run on the same
+        # machine, and 0.0.0.0 would expose the API to the LAN.
+        uvicorn.run(app, host="127.0.0.1", port=args.port)
     elif args.file:
         result = app_instance.process_file(Path(args.file))
         print(json.dumps(result, indent=2))

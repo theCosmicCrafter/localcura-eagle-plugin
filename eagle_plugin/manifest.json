@@ -1,11 +1,11 @@
 {
   "id": "com.cosmictagger.plugin",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "name": "CosmicTagger AI",
   "description": "Local-first AI tagging for images, video, audio and text using Ollama.",
   "logo": "logo.png",
   "keywords": ["ai", "tagging", "aesthetic", "vlm", "audio", "video"],
-  "devTools": true,
+  "devTools": false,
   "main": {
     "url": "index.html",
     "width": 400,

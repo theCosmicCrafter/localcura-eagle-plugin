@@ -116,7 +116,7 @@ python check_requirements.py
    python backend/localcura.py --start-server --port 8005
    ```
 
-   - The system will automatically check for and pull `qwen3-vl` if it's missing.
+   - The system will automatically check for and pull `qwen3-vl:8b-instruct` if it's missing.
 3. **In Eagle**:
    - Load the unpacked plugin from the `eagle_plugin` folder.
    - Select items and click **"Analyze & Tag Selected"**.
@@ -132,7 +132,7 @@ Create a `.env` file in the root directory:
 
 ```env
 OLLAMA_BASE_URL=http://localhost:11434/api
-OLLAMA_MODEL=qwen3-vl:8b
+OLLAMA_MODEL=qwen3-vl:8b-instruct
 
 # Optional toggles
 EXTRACT_METADATA=true

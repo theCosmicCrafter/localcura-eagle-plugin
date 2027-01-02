@@ -33,3 +33,6 @@ Thumbs.db
 
 # Node (if eagle plugin uses npm later)
 node_modules/
+
+# Downloaded ML weights (aesthetic predictor)
+models/

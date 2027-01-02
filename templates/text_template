@@ -20,8 +20,14 @@
       "type": "tags",
       "tagsType": "example",
       "tagsList": [
-        "Analytical", "Persuasive", "Satirical", "Formal",
-        "Casual", "Technical", "Emotional", "Narrative"
+        "Analytical",
+        "Persuasive",
+        "Satirical",
+        "Formal",
+        "Casual",
+        "Technical",
+        "Emotional",
+        "Narrative"
       ],
       "instruction": "Characterize the voice/style (2–3 tags). Key 'tone'."
     },
@@ -30,8 +36,14 @@
       "type": "tags",
       "tagsType": "example",
       "tagsList": [
-        "General Audience", "Specialist", "Internal Memo", "Marketing",
-        "Educational", "Research", "Fiction", "Transcript"
+        "General Audience",
+        "Specialist",
+        "Internal Memo",
+        "Marketing",
+        "Educational",
+        "Research",
+        "Fiction",
+        "Transcript"
       ],
       "instruction": "Specify target reader & document purpose. Key 'intent'."
     },
@@ -40,12 +52,6 @@
       "type": "tags",
       "tagsType": "none",
       "instruction": "List people, organizations, locations, or works cited. Include descriptors (e.g., 'NASA – agency'). Key 'entities'."
-    },
-    {
-      "name": "Similar Authors",
-      "type": "tags",
-      "tagsType": "example",
-      "instruction": "Provide 2–4 writers or publications with comparable tone or subject matter. Key 'similar authors'."
     }
   ],
   "skipRule": {

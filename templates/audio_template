@@ -16,9 +16,19 @@
       "type": "tags",
       "tagsType": "example",
       "tagsList": [
-        "Ambient", "Classical", "Electronic", "Hip-Hop", "Jazz",
-        "Lo-fi", "Metal", "Pop", "Rock", "Soundtrack",
-        "World", "Field Recording", "Podcast"
+        "Ambient",
+        "Classical",
+        "Electronic",
+        "Hip-Hop",
+        "Jazz",
+        "Lo-fi",
+        "Metal",
+        "Pop",
+        "Rock",
+        "Soundtrack",
+        "World",
+        "Field Recording",
+        "Podcast"
       ],
       "instruction": "Identify primary genres (max 3). Key must be 'genre'."
     },
@@ -27,8 +37,14 @@
       "type": "tags",
       "tagsType": "example",
       "tagsList": [
-        "Calm", "Energetic", "Melancholic", "Uplifting", "Dark",
-        "Playful", "Intense", "Meditative"
+        "Calm",
+        "Energetic",
+        "Melancholic",
+        "Uplifting",
+        "Dark",
+        "Playful",
+        "Intense",
+        "Meditative"
       ],
       "instruction": "Describe emotional character (2–4 tags). Key 'mood'."
     },
@@ -43,8 +59,14 @@
       "type": "tags",
       "tagsType": "example",
       "tagsList": [
-        "Intro", "Verse", "Chorus", "Bridge", "Drop",
-        "Outro", "Loop", "Improvisation"
+        "Intro",
+        "Verse",
+        "Chorus",
+        "Bridge",
+        "Drop",
+        "Outro",
+        "Loop",
+        "Improvisation"
       ],
       "instruction": "Note notable sections or forms (ordered if possible). Key 'structure'."
     },
@@ -53,17 +75,19 @@
       "type": "tags",
       "tagsType": "example",
       "tagsList": [
-        "Lo-fi", "Hi-fi", "Analog", "Digital", "Live",
-        "Studio", "Field Recording", "Stereo Wide", "Mono",
-        "Heavy Compression", "Reverb-heavy"
+        "Lo-fi",
+        "Hi-fi",
+        "Analog",
+        "Digital",
+        "Live",
+        "Studio",
+        "Field Recording",
+        "Stereo Wide",
+        "Mono",
+        "Heavy Compression",
+        "Reverb-heavy"
       ],
       "instruction": "Summarize mix/recording characteristics. Key 'production'."
-    },
-    {
-      "name": "Similar Artists",
-      "type": "tags",
-      "tagsType": "example",
-      "instruction": "Provide 2–4 artists/producers/podcasts with comparable style. Key 'similar artists'."
     }
   ],
   "skipRule": {

@@ -1835,7 +1835,7 @@ def process(
 
 
 @app.post("/process/batch")
-async def process_batch(files: List[UploadFile] = File(...)):
+def process_batch(files: List[UploadFile] = File(...)):
     """Process multiple files in one request."""
     results = []
     errors = []
@@ -1858,7 +1858,7 @@ async def process_batch(files: List[UploadFile] = File(...)):
 
 
 @app.post("/process/batch/paths")
-async def process_batch_paths(payload: Dict[str, Any]):
+def process_batch_paths(payload: Dict[str, Any]):
     """Process files by their local file paths."""
     paths = payload.get("paths", [])
     options = payload.get("options") if isinstance(payload.get("options"), dict) else {}

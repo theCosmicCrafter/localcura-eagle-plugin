@@ -5,7 +5,7 @@
   "description": "Local-first AI tagging for images, video, audio and text using Ollama.",
   "logo": "logo.png",
   "keywords": ["ai", "tagging", "aesthetic", "vlm", "audio", "video"],
-  "devTools": true,
+  "devTools": false,
   "main": {
     "url": "index.html",
     "width": 400,

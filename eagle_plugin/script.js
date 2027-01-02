@@ -1238,13 +1238,13 @@ async function processImages() {
     // Setup Queue UI
     queueSection.style.display = 'flex';
     queueGrid.innerHTML = '';
-    syncQueueEmpty();
     queueProgress.textContent = `0/${totalItems}`;
     processedCountEl.textContent = "0";
 
     // Populate Queue with Pending items
     const allItems = items;
     allItems.forEach(item => createQueueItem(item));
+    syncQueueEmpty();
 
     // Group visually similar images so duplicates receive propagated tags
     let workItems = allItems;

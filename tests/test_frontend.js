@@ -23,9 +23,34 @@ const eagleMock = {
         removeItemSync: (k) => { delete storageData[k]; },
     },
     item: {
-        getSelected: async () => [],
+        getSelected: async () => eagleMock._selected || [],
         getAll: async () => [],
+        get: async (opts) => {
+            if (opts && opts.isUnfiled) return eagleMock._unfiled || [];
+            if (opts && opts.id) return { id: opts.id, name: 'mock', tags: [], folders: [] };
+            return [];
+        },
+        getById: async (id) => ({ id, name: 'mock', tags: [], folders: [] }),
     },
+    folder: {
+        getAll: async () => eagleMock._folders || [],
+        create: async (opts) => {
+            const f = { id: 'F' + (++eagleMock._fid), name: opts.name, parent: opts.parent || null };
+            (eagleMock._folders = eagleMock._folders || []).push(f);
+            return f;
+        },
+        createSubfolder: async (pid, opts) => {
+            const f = { id: 'F' + (++eagleMock._fid), name: opts.name, parent: pid };
+            (eagleMock._folders = eagleMock._folders || []).push(f);
+            return f;
+        },
+        getById: async (id) => (eagleMock._folders || []).find(f => f.id === id) || null,
+    },
+    _folders: [],
+    _fid: 0,
+    _unfiled: [],
+    _selected: [],
+    window: { setProgress() {}, hide() {} },
     library: { info: async () => ({ path: '/lib' }) },
     onPluginCreate: (fn) => { eagleMock._onCreate = fn; },
     onPluginRun: (fn) => { eagleMock._onRun = fn; },
@@ -268,6 +293,139 @@ vm.runInContext(src, sandbox, { filename: 'script.js' });
     checkServerIdentity({ server_version: '1.2.0', instance_id: 'def', pid: 2 });
     check('matching version does not warn', vm.runInContext('window.__warns.length', sandbox) === 1);
     vm.runInContext('toast = undefined', sandbox);
+
+    // ---- auto-file: topic mapper -------------------------------------------
+    const deriveTopic = vm.runInContext('deriveTopic', sandbox);
+    check('topic: portrait tags', deriveTopic({ tags: ['portrait', 'soft lighting'] }) === 'portrait');
+    check('topic: scifi tags', deriveTopic({ tags: ['cyberpunk', 'neon'] }) === 'scifi');
+    check('topic: creature from annotation alone',
+        deriveTopic({ tags: [], annotation: 'a fierce dragon perched on a rock' }) === 'creature');
+    check('topic: texture-asset', deriveTopic({ tags: ['seamless', 'pbr'] }) === 'texture-asset');
+    check('topic: landscape', deriveTopic({ tags: ['mountain', 'sunset'] }) === 'landscape');
+    check('topic: architecture', deriveTopic({ tags: ['interior', 'building'] }) === 'architecture');
+    check('topic: screenshot keyword', deriveTopic({ tags: ['screenshot'] }) === 'screenshot');
+    check('topic: no hits → misc', deriveTopic({ tags: ['xyzzy', 'plugh'] }) === 'misc');
+    check('topic: empty item → misc', deriveTopic({}) === 'misc');
+    check('topic: mp3 ext → audio', deriveTopic({ ext: 'mp3', tags: ['portrait'] }) === 'audio');
+    check('topic: mp4 ext → video', deriveTopic({ ext: 'mp4', tags: ['landscape'] }) === 'video');
+    check('topic: pdf ext → document', deriveTopic({ ext: 'pdf', tags: [] }) === 'document');
+    check('topic: tag hit outweighs annotation mention',
+        deriveTopic({ tags: ['portrait'], annotation: 'captured on a mountain' }) === 'portrait');
+    check('topic: word-boundary (catalog ≠ cat)',
+        deriveTopic({ tags: ['catalog', 'metadata'] }) === 'misc');
+
+    // ---- auto-file: date skeleton ------------------------------------------
+    const itemDateString = vm.runInContext('itemDateString', sandbox);
+    const fixedNow = new Date(2025, 5, 15, 12, 0, 0).getTime(); // local noon 2025-06-15
+    const fmt = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+    check('date: importedAt ms → local date',
+        itemDateString({ importedAt: new Date(2024, 11, 25, 9, 0, 0).getTime() }, fixedNow) === '2024-12-25');
+    check('date: seconds-epoch scaled to ms',
+        itemDateString({ importedAt: 1704067200 }, fixedNow) === fmt(1704067200 * 1000));
+    check('date: missing timestamps → today',
+        itemDateString({}, fixedNow) === '2025-06-15');
+    check('date: zero importedAt → today',
+        itemDateString({ importedAt: 0 }, fixedNow) === '2025-06-15');
+    check('date: modifiedAt as secondary',
+        itemDateString({ importedAt: 0, modifiedAt: new Date(2024, 0, 2, 15).getTime() }, fixedNow) === '2024-01-02');
+
+    // ---- auto-file: plan builder -------------------------------------------
+    const buildFilingPlan = vm.runInContext('buildFilingPlan', sandbox);
+    const plan = buildFilingPlan([
+        { id: 'i1', name: 'a', ext: 'png', tags: ['portrait'], importedAt: new Date(2025, 2, 4, 12).getTime() },
+        { id: 'i2', name: 'b', ext: 'mp3', tags: [], importedAt: 0 },
+        { id: 'i3', name: 'c', ext: 'png', tags: ['xyzzy'], importedAt: 0 },
+    ], fixedNow);
+    check('plan: path shape images/YYYY-MM-DD/topic',
+        plan[0].path === 'images/2025-03-04/portrait', plan[0].path);
+    check('plan: parts array',
+        JSON.stringify(plan[0].parts) === '["images","2025-03-04","portrait"]');
+    check('plan: ext-derived topic + fallback date',
+        plan[1].path === 'images/2025-06-15/audio', plan[1].path);
+    check('plan: unknown topic → misc',
+        plan[2].path === 'images/2025-06-15/misc', plan[2].path);
+    check('plan: empty input → empty plan',
+        JSON.stringify(buildFilingPlan([])) === '[]');
+
+    // ---- auto-file: folder membership is union-only -------------------------
+    const mergeFolderIds = vm.runInContext('mergeFolderIds', sandbox);
+    check('mergeFolderIds unions without losing existing',
+        JSON.stringify(mergeFolderIds(['a', 'b'], ['b', 'c'])) === '["a","b","c"]');
+    check('mergeFolderIds tolerates empty/undefined',
+        JSON.stringify(mergeFolderIds(null, ['x'])) === '["x"]'
+        && JSON.stringify(mergeFolderIds(['x'], null)) === '["x"]'
+        && JSON.stringify(mergeFolderIds(undefined, undefined)) === '[]');
+
+    const indexFolders = vm.runInContext('indexFolders', sandbox);
+    const fidx = indexFolders([
+        { id: 'r', name: 'Images', parent: null },
+        { id: 'd', name: '2025-01-01', parent: 'r' },
+        { id: 'p', name: 'Portrait', parent: 'd' },
+        { id: 'z', name: 'Elsewhere', parent: null },
+    ]);
+    check('folder index resolves nested path case-insensitively',
+        fidx.byPath['images/2025-01-01/portrait'] === 'p');
+    check('folder index maps id → path', fidx.pathOf['p'] === 'images/2025-01-01/portrait');
+    check('folder index tolerates dangling parent',
+        indexFolders([{ id: 'o', name: 'orphan', parent: 'nope' }]).pathOf['o'] === 'orphan');
+
+    // ---- auto-file: isolated write step ------------------------------------
+    const fileItemIntoFolder = vm.runInContext('fileItemIntoFolder', sandbox);
+    let savedFolders = null;
+    const fItem1 = {
+        name: 'x', folders: ['keep1'],
+        save: async function () { savedFolders = [...this.folders]; return true; },
+    };
+    await fileItemIntoFolder(fItem1, 'new1');
+    check('filing writes union (existing membership preserved)',
+        savedFolders.includes('keep1') && savedFolders.includes('new1'), JSON.stringify(savedFolders));
+    const fItem2 = {
+        name: 'y',
+        save: async function () { savedFolders = this.folders ? [...this.folders] : null; return true; },
+    };
+    await fileItemIntoFolder(fItem2, 'n');
+    check('filing initializes missing folders array',
+        JSON.stringify(savedFolders) === '["n"]', JSON.stringify(savedFolders));
+    const fItem3 = {
+        name: 'z', folders: [],
+        save: async function () { return false; },
+    };
+    let threw = false;
+    try { await fileItemIntoFolder(fItem3, 'n'); } catch (e) { threw = true; }
+    check('filing surfaces save()=false as an error', threw === true);
+
+    // ---- auto-file: folder path resolution + creation -----------------------
+    eagleMock._folders = [{ id: 'F0', name: 'images', parent: null }];
+    eagleMock._fid = 1;
+    vm.runInContext('autoFileFolderIndex = null', sandbox);
+    const ensureFolderPath = vm.runInContext('ensureFolderPath', sandbox);
+    const leaf = await ensureFolderPath(['images', '2025-03-04', 'portrait']);
+    check('ensureFolderPath returns leaf id under existing root',
+        typeof leaf === 'string' && leaf !== 'F0', leaf);
+    const dateFolder = eagleMock._folders.find(f => f.name === '2025-03-04');
+    const topicFolder = eagleMock._folders.find(f => f.name === 'portrait');
+    check('ensureFolderPath nests date under root, topic under date',
+        dateFolder && dateFolder.parent === 'F0' && topicFolder && topicFolder.parent === dateFolder.id);
+    check('ensureFolderPath is idempotent (reuses, no dupes)',
+        await ensureFolderPath(['images', '2025-03-04', 'portrait']) === leaf
+        && eagleMock._folders.filter(f => f.name === 'portrait').length === 1);
+    const otherLeaf = await ensureFolderPath(['other']);
+    check('ensureFolderPath creates missing root level',
+        otherLeaf !== 'F0' && eagleMock._folders.some(f => f.name === 'other' && !f.parent));
+
+    // ---- auto-file: collection source ---------------------------------------
+    const collectAutoFileItems = vm.runInContext('collectAutoFileItems', sandbox);
+    eagleMock._unfiled = [{ id: 'u1', name: 'u', ext: 'png', tags: [], folders: [], save: async () => true }];
+    const c1 = await collectAutoFileItems();
+    check('collect prefers the documented isUnfiled query',
+        c1.source === 'unfiled' && c1.items.length === 1 && c1.items[0].id === 'u1');
+    const origGet = eagleMock.item.get;
+    eagleMock.item.get = async () => { throw new Error('unsupported option'); };
+    eagleMock._selected = [{ id: 's1', folders: [] }];
+    const c2 = await collectAutoFileItems();
+    check('collect falls back to selection when isUnfiled unsupported',
+        c2.source === 'selected' && c2.items.length === 1 && c2.items[0].id === 's1');
+    eagleMock.item.get = origGet;
 
     console.log(`\n${passed} passed, ${failed} failed`);
     process.exit(failed ? 1 : 0);

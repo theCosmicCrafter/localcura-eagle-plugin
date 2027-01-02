@@ -373,6 +373,7 @@ const selCountEl = document.getElementById('selCount');
 const processedCountEl = document.getElementById('processedCount');
 const startBtn = document.getElementById('startBtn');
 const stopBtn = document.getElementById('stopBtn');
+const autoFileBtn = document.getElementById('autoFileBtn');
 const serverToggle = document.getElementById('serverToggle');
 const queueSection = document.getElementById('queueSection');
 const queueGrid = document.getElementById('queueGrid');
@@ -664,6 +665,18 @@ function updateUIState() {
         // Don't return, update counts anyway
     } else {
         startBtn.disabled = isProcessing || selCountEl.textContent === '0';
+    }
+
+    // Auto-file needs no backend — only eagle.folder + eagle.item.get — but
+    // never runs alongside an active batch (it reuses the same queue UI and
+    // the isProcessing flag to drive the Stop button).
+    const folderApiReady = !!(
+        typeof eagle !== 'undefined'
+        && eagle.folder && eagle.folder.getAll
+        && eagle.item && eagle.item.get
+    );
+    if (autoFileBtn) {
+        autoFileBtn.disabled = isProcessing || isFiling || !folderApiReady;
     }
 
     eagle.item.getSelected().then(items => {
@@ -2039,6 +2052,562 @@ function resetSettings() {
     toast('Settings reset to defaults', 'success');
 }
 
+// ============================================================================
+// Auto-File — hybrid filing: date skeleton + topical subfolders
+// ----------------------------------------------------------------------------
+// Files uncategorized items into 'images/YYYY-MM-DD/<topic>', matching the
+// library's established pattern. The date comes from the item's documented
+// `importedAt` timestamp (falling back to `modifiedAt`, then today); the topic
+// is derived deterministically from the item's existing tags + annotation —
+// no inference, no backend required.
+//
+// Docs (eagle-docs corpus):
+//  - eagle.item.get({ isUnfiled: true }) is the documented "not yet
+//    categorized" query; `fields` slims the payload for large libraries.
+//  - item.folders is a documented writable string[] of folder ids, persisted
+//    via item.save() like tags/star — but real-world folder-write semantics
+//    are unverified, so EVERY folder mutation goes through the single small
+//    fileItemIntoFolder() below for easy patching.
+//  - eagle.folder.getAll()/create()/createSubfolder() are documented; Folder
+//    instances expose `parent` (id) which we walk to build full paths.
+// ============================================================================
+
+const AUTOFILE_ROOT = 'images';
+const AUTOFILE_ITEM_FIELDS = ['id', 'name', 'ext', 'tags', 'annotation', 'folders', 'importedAt', 'modifiedAt', 'filePath'];
+
+// File-extension topics: the medium is a stronger filing axis than keywords
+// for non-image assets, so these short-circuit before keyword scoring.
+const MEDIA_EXT_TOPICS = {
+    video: ['mp4', 'mov', 'webm', 'avi', 'mkv', 'flv', 'wmv', 'm4v', 'mpg', 'mpeg', '3gp', 'ts'],
+    audio: ['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'opus', 'aiff', 'mid', 'midi', 'wma'],
+    document: ['pdf', 'txt', 'md', 'doc', 'docx', 'rtf', 'odt', 'epub', 'mobi', 'html', 'htm'],
+};
+
+// Controlled topical vocabulary. Order matters: on a score tie the earlier
+// topic wins, so specific asset-type topics precede broad subject topics and
+// 'misc' is the implicit fallback when nothing scores.
+const TOPIC_KEYWORDS = [
+    { topic: 'screenshot', keywords: [
+        'screenshot', 'screen capture', 'screencap', 'screengrab', 'screen shot',
+    ]},
+    { topic: 'texture-asset', keywords: [
+        'texture', 'seamless', 'tileable', 'pbr', 'normal map', 'material',
+        'sprite', 'spritesheet', 'sprite sheet', 'tileset', 'tile set',
+        'game asset', 'asset pack', 'brush set', 'icon set', 'heightmap',
+        'alpha map',
+    ]},
+    { topic: 'portrait', keywords: [
+        'portrait', 'portraiture', 'headshot', 'head shot', 'selfie',
+        'face', 'bust', 'profile picture', 'close-up', 'closeup',
+    ]},
+    { topic: 'character', keywords: [
+        'character', 'character design', 'original character', 'oc',
+        'concept art', 'reference sheet', 'model sheet', 'turnaround',
+        'avatar', 'persona', 'vtuber',
+    ]},
+    { topic: 'creature', keywords: [
+        'creature', 'dragon', 'monster', 'beast', 'wildlife', 'animal',
+        'bird', 'wolf', 'fox', 'cat', 'dog', 'insect', 'fish', 'fauna',
+        'pet', 'dinosaur', 'critter',
+    ]},
+    { topic: 'landscape', keywords: [
+        'landscape', 'scenery', 'mountain', 'mountains', 'ocean', 'seascape',
+        'beach', 'forest', 'desert', 'valley', 'sunset', 'sunrise',
+        'nature', 'vista', 'countryside', 'river', 'lake', 'meadow',
+        'skyscape', 'cloudscape',
+    ]},
+    { topic: 'architecture', keywords: [
+        'architecture', 'building', 'buildings', 'interior', 'interior design',
+        'house', 'cityscape', 'urban', 'street', 'streetscape', 'room',
+        'temple', 'castle', 'bridge', 'skyline', 'village', 'facade',
+        'brutalist', 'brutalism', 'city',
+    ]},
+    { topic: 'scifi', keywords: [
+        'sci-fi', 'scifi', 'sci fi', 'cyberpunk', 'robot', 'robotic',
+        'mecha', 'mech', 'spaceship', 'spacecraft', 'space station',
+        'futuristic', 'futurism', 'cyber', 'cyborg', 'neon', 'dystopia',
+        'dystopian', 'android', 'hologram', 'starship', 'outer space',
+    ]},
+    { topic: 'fantasy', keywords: [
+        'fantasy', 'magic', 'magical', 'medieval', 'sword', 'wizard',
+        'witch', 'elf', 'elven', 'fairy', 'dungeon', 'knight',
+        'mythology', 'mythical', 'rune', 'runes', 'potion', 'spell',
+        'sorcerer', 'tavern', 'enchanted',
+    ]},
+    { topic: 'abstract', keywords: [
+        'abstract', 'geometric', 'fractal', 'generative', 'procedural',
+        'glitch', 'minimal', 'minimalist', 'gradient', 'kaleidoscope',
+        'symmetry', 'symmetrical', 'psychedelic', 'op art', 'optical',
+    ]},
+    { topic: 'document', keywords: [
+        'document', 'paperwork', 'handwriting', 'handwritten', 'scan',
+        'scanned', 'receipt', 'invoice', 'typography', 'calligraphy',
+        'letterhead', 'manuscript', 'spreadsheet',
+    ]},
+    { topic: 'audio', keywords: [
+        'music', 'song', 'album', 'podcast', 'waveform', 'instrumental',
+        'mixtape', 'album art', 'album cover', 'audio',
+    ]},
+    { topic: 'video', keywords: [
+        'video', 'animation', 'animated', 'footage', 'timelapse',
+        'time-lapse', 'film still', 'cinematic clip',
+    ]},
+];
+
+const _topicRegexCache = new Map();
+function _topicKeywordRegex(kw) {
+    // Word-boundary match so 'cat' doesn't hit 'catalog'; multi-word phrases
+    // like 'character design' work the same way.
+    let re = _topicRegexCache.get(kw);
+    if (!re) {
+        const esc = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        re = new RegExp(`(?:^|[^a-z0-9])${esc}(?:[^a-z0-9]|$)`);
+        _topicRegexCache.set(kw, re);
+    }
+    return re;
+}
+
+// Derive ONE canonical topic for an item. Pure — unit-tested.
+function deriveTopic(item) {
+    const ext = String(item && item.ext || '').toLowerCase().replace(/^\./, '');
+    for (const [topic, exts] of Object.entries(MEDIA_EXT_TOPICS)) {
+        if (exts.includes(ext)) return topic;
+    }
+
+    // Tag hits weigh 2 (curated vocabulary written by the tagger);
+    // annotation hits weigh 1 (free text, noisier).
+    const tagText = (Array.isArray(item && item.tags) ? item.tags : [])
+        .map(t => String(t).toLowerCase()).join('\n');
+    const annotationText = String(item && item.annotation || '').toLowerCase();
+
+    let bestTopic = 'misc';
+    let bestScore = 0;
+    for (const { topic, keywords } of TOPIC_KEYWORDS) {
+        let score = 0;
+        for (const kw of keywords) {
+            const re = _topicKeywordRegex(kw);
+            if (re.test(tagText)) score += 2;
+            else if (re.test(annotationText)) score += 1;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            bestTopic = topic;
+        }
+    }
+    return bestTopic;
+}
+
+// 'YYYY-MM-DD' for an item: importedAt (documented ms timestamp) first,
+// modifiedAt as secondary, today's date as the final fallback.
+// Seconds-epoch values are tolerated; anything implausibly old falls back.
+function itemDateString(item, now = Date.now()) {
+    let ts = Number(item && item.importedAt);
+    if (!(ts > 0)) ts = Number(item && item.modifiedAt);
+    if (!(ts > 0)) ts = Number(now) || Date.now();
+    if (ts >= 1e9 && ts < 1e12) {
+        ts *= 1000; // seconds epoch → ms
+    } else if (ts < 1e9) {
+        // <1e9 covers garbage and pre-2001 ms timestamps — not a real import
+        // date for this library, so today's date is the honest fallback.
+        ts = Number(now) || Date.now();
+    }
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return itemDateString(null, now);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+// Pure plan builder: one entry per item with its full target path.
+// [{ item, topic, dateStr, parts: ['images', date, topic], path }]
+function buildFilingPlan(items, now = Date.now()) {
+    const plan = [];
+    for (const item of (items || [])) {
+        const topic = deriveTopic(item);
+        const dateStr = itemDateString(item, now);
+        const parts = [AUTOFILE_ROOT, dateStr, topic];
+        plan.push({ item, topic, dateStr, parts, path: parts.join('/') });
+    }
+    return plan;
+}
+
+// Set-union of folder ids. Filing NEVER removes an existing membership.
+function mergeFolderIds(existing, added) {
+    const out = [];
+    for (const id of [...(existing || []), ...(added || [])]) {
+        if (id && !out.includes(id)) out.push(id);
+    }
+    return out;
+}
+
+// Build path indexes from eagle.folder.getAll() results by walking each
+// folder's `parent` chain (documented Folder props: id, name, parent).
+// Keys are lowercased so 'Images' and 'images' resolve to the same folder.
+function indexFolders(folders) {
+    const byId = {};
+    for (const f of (folders || [])) {
+        if (f && f.id) byId[f.id] = f;
+    }
+    const byPath = {};   // 'root/child/grandchild' -> folder id
+    const pathOf = {};   // folder id -> path
+    for (const f of (folders || [])) {
+        if (!f || !f.id) continue;
+        const segs = [];
+        let cur = f;
+        let guard = 0;
+        while (cur && guard++ < 30) {
+            segs.unshift(String(cur.name || '').toLowerCase());
+            cur = (cur.parent && byId[cur.parent]) || null;
+        }
+        const p = segs.join('/');
+        pathOf[f.id] = p;
+        if (!(p in byPath)) byPath[p] = f.id; // first wins on duplicate paths
+    }
+    return { byId, byPath, pathOf };
+}
+
+// ---- live Eagle layer ------------------------------------------------------
+
+let autoFileFolderIndex = null;
+let isFiling = false;
+
+async function refreshFolderIndex() {
+    let folders = [];
+    try {
+        folders = await eagle.folder.getAll() || [];
+    } catch (e) {
+        console.warn('[AutoFile] eagle.folder.getAll() failed:', e);
+    }
+    autoFileFolderIndex = indexFolders(folders);
+    return autoFileFolderIndex;
+}
+
+async function createFolderSegment(name, parentId) {
+    try {
+        const f = parentId
+            ? await eagle.folder.createSubfolder(parentId, { name })
+            : await eagle.folder.create({ name });
+        return (f && f.id) ? f.id : null;
+    } catch (e) {
+        console.warn(`[AutoFile] folder create failed for '${name}' (parent=${parentId || 'root'}):`, e);
+        return null;
+    }
+}
+
+// Resolve ['images','YYYY-MM-DD','topic'] to the leaf folder id, creating any
+// missing level. The index is cached per run; a create failure refreshes it
+// once in case the folder exists under a stale map.
+async function ensureFolderPath(parts) {
+    if (!autoFileFolderIndex) await refreshFolderIndex();
+    let parentId = null;
+    let pathKey = '';
+    for (const part of parts) {
+        const seg = String(part).toLowerCase();
+        pathKey = pathKey ? `${pathKey}/${seg}` : seg;
+        let id = autoFileFolderIndex.byPath[pathKey];
+        if (!id) {
+            id = await createFolderSegment(part, parentId);
+            if (!id) {
+                await refreshFolderIndex();
+                id = autoFileFolderIndex.byPath[pathKey]
+                    || await createFolderSegment(part, parentId);
+            }
+            if (!id) throw new Error(`Could not create folder '${part}'`);
+            autoFileFolderIndex.byPath[pathKey] = id;
+            autoFileFolderIndex.byId[id] = { id, name: part, parent: parentId };
+            autoFileFolderIndex.pathOf[id] = pathKey;
+        }
+        parentId = id;
+    }
+    return parentId;
+}
+
+// THE write step — the only place item.folders is mutated. Kept deliberately
+// small and loud: if real Eagle's save() semantics differ for folder
+// assignment (e.g. folders ignored, or replaced server-side), this is the
+// one function to patch.
+async function fileItemIntoFolder(item, folderId) {
+    const before = Array.isArray(item.folders) ? item.folders.slice() : [];
+    const next = mergeFolderIds(before, [folderId]);
+    console.log(`[AutoFile] ${item.name}: folders ${JSON.stringify(before)} -> ${JSON.stringify(next)}`);
+    item.folders = next;
+    const ok = await item.save();
+    if (ok === false) throw new Error('item.save() returned false');
+    return ok;
+}
+
+// Primary source is the documented isUnfiled query; if this Eagle version
+// rejects it, fall back to the current selection (caller filters and the UI
+// copy explains).
+async function collectAutoFileItems() {
+    try {
+        let items = await eagle.item.get({
+            isUnfiled: true,
+            fields: AUTOFILE_ITEM_FIELDS,
+        });
+        if (items && items.length && typeof items[0].save !== 'function') {
+            // A field-limited fetch returning plain objects can't be mutated —
+            // refetch fully. save() is the documented mutation path.
+            console.warn('[AutoFile] field-limited items lack save(); refetching full items');
+            items = await eagle.item.get({ isUnfiled: true });
+        }
+        if (Array.isArray(items)) return { items, source: 'unfiled' };
+        throw new Error('isUnfiled query returned non-array');
+    } catch (e) {
+        console.warn('[AutoFile] isUnfiled query failed, falling back to selection:', e);
+        const items = await eagle.item.getSelected();
+        return { items: items || [], source: 'selected' };
+    }
+}
+
+// Entry point: collect → plan → dry-run preview. Filing NEVER happens here —
+// only from the preview's explicit confirm button.
+async function runAutoFile() {
+    if (isProcessing || isFiling) return;
+    isFiling = true;
+    updateUIState();
+    try {
+        log('Collecting uncategorized items...', 'info', { toast: false });
+        const { items, source } = await collectAutoFileItems();
+        let candidates = items;
+        if (source === 'selected') {
+            // Safety scope preserved: even on the selection fallback, only
+            // uncategorized items are filing candidates.
+            candidates = items.filter(i => !(Array.isArray(i.folders) && i.folders.length));
+        }
+        if (candidates.length === 0) {
+            toast(source === 'selected'
+                ? `Unfiled query unavailable — and none of the ${items.length} selected item${items.length === 1 ? ' is' : 's are'} uncategorized`
+                : 'Nothing uncategorized to file', 'info');
+            return;
+        }
+        const plan = buildFilingPlan(candidates);
+        showAutoFilePreview(plan, source);
+    } catch (e) {
+        console.error('[AutoFile] collect/plan failed:', e);
+        toast(`Auto-file failed: ${e.message}`, 'error');
+    } finally {
+        isFiling = false;
+        updateUIState();
+    }
+}
+
+// Dry-run preview panel — mirrors showPreviewPanel's chrome. Groups items by
+// target path with counts; the confirm button is the only path to writes.
+function showAutoFilePreview(plan, source) {
+    const existing = document.getElementById('autoFilePanel');
+    if (existing) existing.remove();
+
+    const panel = document.createElement('div');
+    panel.id = 'autoFilePanel';
+    panel.style.cssText = `
+        position: fixed; top: 60px; left: 10px; right: 10px; bottom: 60px;
+        background: var(--bg-card); border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-lg); z-index: 950;
+        display: flex; flex-direction: column;
+        box-shadow: 0 8px 40px rgba(0,0,0,0.6); overflow: hidden;
+    `;
+
+    const groups = {};
+    const order = [];
+    for (const e of plan) {
+        if (!groups[e.path]) { groups[e.path] = []; order.push(e.path); }
+        groups[e.path].push(e);
+    }
+    order.sort(); // chronological dates, alphabetical topics — deterministic
+
+    const MAX_NAMES = 8;
+    const rows = order.map(path => {
+        const list = groups[path];
+        const names = list.slice(0, MAX_NAMES).map(e => {
+            const nm = String(e.item.name || e.item.id || 'item').replace(/</g, '&lt;');
+            return `<div style="font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${nm}</div>`;
+        }).join('');
+        const more = list.length > MAX_NAMES
+            ? `<div style="font-size:11px;color:var(--text-dim);">… and ${list.length - MAX_NAMES} more</div>`
+            : '';
+        return `
+            <div style="border-bottom:1px solid var(--border-subtle);padding:8px 12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <span class="font-mono" style="font-size:11px;color:var(--primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${path}</span>
+                    <span style="color:var(--text-dim);font-size:11px;white-space:nowrap;">${list.length} item${list.length === 1 ? '' : 's'}</span>
+                </div>
+                <div style="margin-top:4px;">${names}${more}</div>
+            </div>`;
+    }).join('');
+
+    const sourceNote = source === 'selected'
+        ? 'Source: selected items, uncategorized only (unfiled query unavailable)'
+        : 'Source: all uncategorized items';
+
+    panel.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px;border-bottom:1px solid var(--border-subtle);">
+            <h3 style="margin:0;font-size:15px;">Auto-File Preview (${plan.length})</h3>
+            <button id="autoFileClose" class="icon-btn" title="Close">×</button>
+        </div>
+        <div style="padding:8px 12px;color:var(--text-dim);font-size:11px;border-bottom:1px solid var(--border-subtle);">
+            ${sourceNote} · existing folder memberships are kept — folders are only added.
+        </div>
+        <div style="flex:1;overflow-y:auto;" id="autoFileRows">${rows}</div>
+        <div style="display:flex;gap:8px;padding:12px;border-top:1px solid var(--border-subtle);">
+            <button id="autoFileConfirm" style="flex:1;background:var(--primary);color:white;border:none;border-radius:6px;padding:8px;font-weight:600;cursor:pointer;">File ${plan.length} item${plan.length === 1 ? '' : 's'}</button>
+            <button id="autoFileCancel" style="flex:1;background:var(--bg-hover);color:var(--text-muted);border:none;border-radius:6px;padding:8px;cursor:pointer;">Cancel</button>
+        </div>
+    `;
+    document.body.appendChild(panel);
+
+    document.getElementById('autoFileConfirm').addEventListener('click', async () => {
+        panel.remove();
+        const report = await executeFiling(plan);
+        showAutoFileReport(report);
+    });
+    const cancel = () => {
+        panel.remove();
+        toast('Auto-file cancelled — nothing written', 'info');
+    };
+    document.getElementById('autoFileCancel').addEventListener('click', cancel);
+    document.getElementById('autoFileClose').addEventListener('click', cancel);
+}
+
+// Confirmed execution: resolve folders, union-add membership, save per item.
+// Reuses the queue UI for progress; every write is wrapped so one failure
+// doesn't abort the batch; the Stop button aborts between items.
+async function executeFiling(plan) {
+    isProcessing = true;
+    isFiling = true;
+    abortController = new AbortController();
+    processedCount = 0;
+    totalItems = plan.length;
+    updateUIState();
+
+    queueSection.style.display = 'flex';
+    queueGrid.innerHTML = '';
+    queueProgress.textContent = `0/${totalItems}`;
+    processedCountEl.textContent = '0';
+    plan.forEach(e => {
+        try {
+            createQueueItem(e.item);
+        } catch (err) {
+            // A malformed item just lacks a tile; its filing still runs and
+            // reports through the counts.
+            console.warn(`[AutoFile] queue tile failed for ${e.item && e.item.name}:`, err);
+        }
+    });
+    syncQueueEmpty();
+
+    let filed = 0, skipped = 0, errors = 0;
+    const errorList = [];
+    let stopped = false;
+
+    try {
+        await refreshFolderIndex();
+
+        for (const entry of plan) {
+            if (abortController.signal.aborted) {
+                stopped = true;
+                break;
+            }
+            const item = entry.item;
+            updateQueueItem(item.id, 'processing');
+            lastActivity.textContent = `Filing: ${item.name}`;
+            activityDot.classList.add('active');
+
+            try {
+                const memberships = Array.isArray(item.folders) ? item.folders : [];
+                // Skip before any create: if the item is already in the exact
+                // target folder, nothing needs to happen (and no folders get
+                // created for it).
+                let targetId = autoFileFolderIndex.byPath[entry.path];
+                if (targetId && memberships.includes(targetId)) {
+                    skipped++;
+                    updateQueueItem(item.id, 'success');
+                } else {
+                    targetId = await ensureFolderPath(entry.parts);
+                    if (memberships.includes(targetId)) {
+                        // Index was refreshed inside ensureFolderPath and now
+                        // shows the item already filed — skip the write.
+                        skipped++;
+                        updateQueueItem(item.id, 'success');
+                    } else {
+                        await fileItemIntoFolder(item, targetId);
+                        filed++;
+                        updateQueueItem(item.id, 'success');
+                    }
+                }
+            } catch (e) {
+                errors++;
+                errorList.push(`${item.name}: ${e.message}`);
+                console.error(`[AutoFile] ${item.name} failed:`, e);
+                updateQueueItem(item.id, 'error', e.message);
+            }
+
+            processedCount++;
+            processedCountEl.textContent = processedCount;
+            queueProgress.textContent = `${processedCount}/${totalItems}`;
+            try {
+                eagle.window.setProgress(totalItems > 0 ? processedCount / totalItems : 0);
+            } catch (e) {}
+            activityDot.classList.remove('active');
+        }
+    } finally {
+        isProcessing = false;
+        isFiling = false;
+        abortController = null;
+        lastActivity.textContent = stopped ? 'Auto-file stopped' : 'Auto-file complete';
+        updateUIState();
+        cleanupQueueMemory();
+    }
+
+    return { filed, skipped, errors, errorList, stopped };
+}
+
+function showAutoFileReport(report) {
+    const { filed, skipped, errors, errorList, stopped } = report;
+    const summary = `Auto-file ${stopped ? 'stopped' : 'complete'}: ${filed} filed · ${skipped} skipped · ${errors} error${errors === 1 ? '' : 's'}`;
+    toast(summary, errors ? 'warn' : 'success', 6000);
+    log(summary, errors ? 'warn' : 'success', { toast: false });
+
+    const existing = document.getElementById('autoFileReportPanel');
+    if (existing) existing.remove();
+
+    const panel = document.createElement('div');
+    panel.id = 'autoFileReportPanel';
+    panel.style.cssText = `
+        position: fixed; top: 60px; left: 10px; right: 10px; bottom: 60px;
+        background: var(--bg-card); border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-lg); z-index: 950;
+        display: flex; flex-direction: column;
+        box-shadow: 0 8px 40px rgba(0,0,0,0.6); overflow: hidden;
+    `;
+
+    const errRows = (errorList || []).slice(0, 10).map(line => {
+        const safe = String(line).replace(/</g, '&lt;');
+        return `<div style="font-size:11px;color:var(--danger);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${safe}</div>`;
+    }).join('');
+    const errMore = (errorList || []).length > 10
+        ? `<div style="font-size:11px;color:var(--text-dim);">… and ${errorList.length - 10} more</div>` : '';
+
+    panel.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px;border-bottom:1px solid var(--border-subtle);">
+            <h3 style="margin:0;font-size:15px;">Auto-File Report</h3>
+            <button id="autoFileReportClose" class="icon-btn" title="Close">×</button>
+        </div>
+        <div style="padding:16px;display:flex;gap:16px;justify-content:center;">
+            <div style="text-align:center;"><div style="font-size:22px;font-weight:700;color:var(--success);">${filed}</div><div style="font-size:11px;color:var(--text-muted);">filed</div></div>
+            <div style="text-align:center;"><div style="font-size:22px;font-weight:700;color:var(--text-muted);">${skipped}</div><div style="font-size:11px;color:var(--text-muted);">skipped</div></div>
+            <div style="text-align:center;"><div style="font-size:22px;font-weight:700;color:${errors ? 'var(--danger)' : 'var(--text-muted)'};">${errors}</div><div style="font-size:11px;color:var(--text-muted);">errors</div></div>
+        </div>
+        <div style="flex:1;overflow-y:auto;padding:0 16px 16px;">${errRows}${errMore}</div>
+        <div style="padding:12px;border-top:1px solid var(--border-subtle);">
+            <button id="autoFileReportDone" style="width:100%;background:var(--bg-hover);color:var(--text-main);border:none;border-radius:6px;padding:8px;cursor:pointer;">Done</button>
+        </div>
+    `;
+    document.body.appendChild(panel);
+
+    const close = () => panel.remove();
+    document.getElementById('autoFileReportDone').addEventListener('click', close);
+    document.getElementById('autoFileReportClose').addEventListener('click', close);
+}
+
 // Keyboard shortcut: Ctrl+Shift+T to tag selected
 window.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 't') {
@@ -2052,6 +2621,7 @@ window.addEventListener('keydown', (e) => {
 // Events
 startBtn.addEventListener('click', processImages);
 stopBtn.addEventListener('click', stopProcessing);
+if (autoFileBtn) autoFileBtn.addEventListener('click', runAutoFile);
 serverToggle.addEventListener('click', toggleServer);
 // clearLogBtn removed in UI update
 closeBtn.addEventListener('click', () => {

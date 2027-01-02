@@ -314,6 +314,36 @@
             background: rgba(239, 68, 68, 0.2);
         }
 
+        /* Auto-File: secondary action, primary accent */
+        .btn-autofile {
+            width: 100%;
+            padding: 11px 16px;
+            border-radius: var(--radius-lg);
+            background: var(--primary-soft);
+            color: var(--primary);
+            border: 1px solid rgba(139, 92, 246, 0.35);
+            font-size: 13px;
+            font-weight: 600;
+            font-family: inherit;
+            cursor: pointer;
+            transition: all 0.15s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            letter-spacing: -0.01em;
+        }
+
+        .btn-autofile:hover:not(:disabled) {
+            background: rgba(139, 92, 246, 0.22);
+            border-color: var(--primary);
+        }
+
+        .btn-autofile:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+
         /* --- Queue: the main event --- */
         .queue-section {
             flex: 1;
@@ -664,6 +694,15 @@
                     </svg>
                     <span>Stop Processing</span>
                 </button>
+
+                <button id="autoFileBtn" class="btn-autofile" title="File uncategorized items into images/YYYY-MM-DD/topic folders">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                        <line x1="12" y1="11" x2="12" y2="17"></line>
+                        <polyline points="9 14 12 11 15 14"></polyline>
+                    </svg>
+                    <span>Auto-File Uncategorized</span>
+                </button>
             </div>
         </div>
 
@@ -695,7 +734,7 @@
     <!-- Toasts -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script src="script.js?v=12"></script>
+    <script src="script.js?v=13"></script>
 </body>
 
 </html>

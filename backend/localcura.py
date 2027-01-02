@@ -96,6 +96,14 @@ except ImportError:
         get_scorer = None
         logger.warning("torch/open-clip not available. CLIP aesthetic scoring will be disabled.")
 
+try:
+    from backend import nsfw_classifier
+except ImportError:
+    try:
+        import nsfw_classifier
+    except ImportError:
+        nsfw_classifier = None
+
 MAX_TEXT_CHARS = 6000
 MAX_IMAGE_SIZE = (1024, 1024)  # Max dimensions for processing
 MAX_FILE_SIZE_MB = 50  # Max file size in MB
@@ -1028,6 +1036,7 @@ class LocalCuraApp:
         )
         verify_tags = opts.get("verify_tags", True)
         max_tags = int(opts.get("max_tags") or os.getenv("MAX_TAGS", "30"))
+        nsfw_detection = opts.get("nsfw_detection", True)
         aesthetic_scoring = opts.get(
             "aesthetic_scoring",
             os.getenv("AESTHETIC_SCORING", "true").lower() == "true",
@@ -1133,6 +1142,8 @@ class LocalCuraApp:
                 if "verified_tags" in result and isinstance(result["verified_tags"], dict):
                     cleaned = result["verified_tags"].get("cleaned", [])
                     result["verified_tags"]["cleaned"] = sanitize_tags(cleaned)[:max_tags]
+                if nsfw_detection:
+                    self._apply_nsfw_backstop(result, [image])
                 _set_cached(contents, result, cache_opts)
                 return result
             except Exception as e:
@@ -1260,6 +1271,8 @@ class LocalCuraApp:
                 result = self._format_result(filename, analysis, media_kind)
                 if aesthetic_scoring:
                     self._apply_real_aesthetic(result, frames)
+                if nsfw_detection:
+                    self._apply_nsfw_backstop(result, frames)
                 if "tags" in result and isinstance(result["tags"], list):
                     result["tags"] = sanitize_tags(result["tags"])[:max_tags]
                 _set_cached(contents, result, cache_opts)
@@ -1318,6 +1331,24 @@ class LocalCuraApp:
         }
         _set_cached(contents, result)
         return result
+
+    def _apply_nsfw_backstop(self, result, frames):
+        """Inject the 'nsfw' tag when the dedicated classifier fires confidently,
+        even if the VLM missed it. Recall backstop so downstream folder rules
+        keyed on the tag stay reliable."""
+        if nsfw_classifier is None or "tags" not in result:
+            return
+        verdict = nsfw_classifier.classify_frames(frames)
+        if not verdict:
+            return
+        result["nsfw"] = verdict
+        if verdict["is_nsfw"] and "nsfw" not in result["tags"]:
+            result["tags"].append("nsfw")
+            logger.info(
+                "NSFW backstop fired for %s (score %.3f)",
+                result.get("file", "?"), verdict["score"],
+            )
+
 
     def _apply_real_aesthetic(self, result: Dict[str, Any], images: List[Image.Image]) -> None:
         """Replace the LLM-invented aesthetic score with the measured CLIP one.

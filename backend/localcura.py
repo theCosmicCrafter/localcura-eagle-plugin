@@ -1739,8 +1739,15 @@ def list_models():
         resp.raise_for_status()
         raw = resp.json().get("models", [])
         models = []
+        seen_digests = set()
         for m in raw:
             name = m.get("name", "")
+            digest = m.get("digest", "")
+            # same underlying blob tagged multiple times — keep first spelling only
+            if digest and digest in seen_digests:
+                continue
+            if digest:
+                seen_digests.add(digest)
             size = m.get("size", 0)
             size_gb = round(size / (1024 ** 3), 2) if size else 0
             # Authoritative: Ollama /api/show reports a capabilities list that
@@ -1763,10 +1770,18 @@ def list_models():
                 "modified": m.get("modified_at", ""),
             })
         models.sort(key=lambda x: x["size_gb"], reverse=True)
+        installed_names = [m["name"] for m in models]
+        default_model = app_instance.cfg.ollama_model
+        if default_model in installed_names:
+            recommended = default_model
+        elif f"{default_model}:latest" in installed_names:
+            recommended = f"{default_model}:latest"
+        else:
+            recommended = next((m["name"] for m in models if m["vision"]), None)
         return {
             "models": models,
-            "recommended": next((m["name"] for m in models if m["vision"]), None),
-            "current": app_instance.cfg.ollama_model,
+            "recommended": recommended,
+            "current": default_model,
         }
     except Exception as e:
         return {"error": str(e), "models": []}

@@ -1048,6 +1048,8 @@ class LocalCuraApp:
             "verify_tags": verify_tags,
             "max_tags": max_tags,
             "aesthetic_scoring": aesthetic_scoring,
+            # backstop results must never be served from pre-backstop cache entries
+            "nsfw_backstop": nsfw_detection,
         }
 
         media_kind = determine_media_kind(filename or "", content_type)

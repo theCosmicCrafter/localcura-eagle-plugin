@@ -14,19 +14,70 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
+// --- Storage shim -------------------------------------------------------
+// eagle.storage existed in Eagle 3.x but is absent from the documented
+// Eagle 4.x API. Delegate to it when present; otherwise persist to a JSON
+// file under eagle.app.userDataPath (the documented location for plugin
+// data); otherwise fall back to memory so init can never hard-fail.
+const store = (() => {
+    const mem = {};
+    const es = (typeof eagle !== 'undefined' && eagle.storage) ? eagle.storage : null;
+
+    let resolvedFile = undefined; // undefined=not tried, null=unavailable, string=path
+    function resolveFile() {
+        if (resolvedFile !== undefined) return resolvedFile;
+        resolvedFile = null;
+        try {
+            const base = eagle.app && eagle.app.userDataPath;
+            if (!base) return null;
+            const dir = path.join(base, 'cosmictagger');
+            fs.mkdirSync(dir, { recursive: true });
+            resolvedFile = path.join(dir, 'storage.json');
+        } catch (e) { resolvedFile = null; }
+        return resolvedFile;
+    }
+    function readAll() {
+        const f = resolveFile();
+        if (!f) return { ...mem };
+        try {
+            if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8') || '{}');
+        } catch (e) {}
+        return {};
+    }
+    function writeAll(obj) {
+        const f = resolveFile();
+        if (!f) { Object.assign(mem, obj); return; }
+        try { fs.writeFileSync(f, JSON.stringify(obj)); } catch (e) {}
+    }
+    const fileSync = {
+        getItemSync: (k) => { const v = readAll()[k]; return v === undefined ? null : v; },
+        setItemSync: (k, v) => { const all = readAll(); all[k] = v; writeAll(all); },
+        removeItemSync: (k) => { const all = readAll(); delete all[k]; writeAll(all); },
+    };
+    const impl = es || fileSync;
+    return {
+        getItemSync: (k) => impl.getItemSync(k),
+        setItemSync: (k, v) => impl.setItemSync(k, v),
+        removeItemSync: (k) => impl.removeItemSync ? impl.removeItemSync(k) : undefined,
+        getItem: async (k) => es && es.getItem ? es.getItem(k) : fileSync.getItemSync(k),
+        setItem: async (k, v) => es && es.setItem ? es.setItem(k, v) : fileSync.setItemSync(k, v),
+        removeItem: async (k) => es && es.removeItem ? es.removeItem(k) : fileSync.removeItemSync(k),
+    };
+})();
+
 // Generate or retrieve API auth token
 let API_TOKEN = '';
 const TOKEN_KEY = 'cosmictagger_api_token';
 
 function getApiToken() {
     try {
-        const stored = eagle.storage.getItemSync ? eagle.storage.getItemSync(TOKEN_KEY) : null;
+        const stored = store.getItemSync ? store.getItemSync(TOKEN_KEY) : null;
         if (stored) return stored;
     } catch (e) {}
     // Generate new token
     const token = crypto.randomBytes(16).toString('hex');
     try {
-        eagle.storage.setItemSync(TOKEN_KEY, token);
+        store.setItemSync(TOKEN_KEY, token);
     } catch (e) {
         console.warn('Failed to store API token:', e);
     }
@@ -43,17 +94,25 @@ function apiFetch(url, options = {}) {
 
 // Dynamic path detection
 let PROJECT_ROOT = "";
+let PLUGIN_PATH = "";
 let VENV_PYTHON = "";
 
 function detectProjectRoot() {
-    // Eagle plugin path points to eagle_plugin/ folder; project root is its parent
+    // Eagle plugin path points to eagle_plugin/ folder; project root is its parent.
+    // The documented source is the onPluginCreate callback param (PLUGIN_PATH);
+    // eagle.plugin is undocumented but kept as a secondary fallback.
+    const candidates = [];
+    if (PLUGIN_PATH) candidates.push(PLUGIN_PATH);
     try {
-        const pluginPath = eagle.plugin.path;
-        if (pluginPath) {
-            return path.dirname(pluginPath);
-        }
-    } catch (e) {
-        console.warn("Could not detect plugin path:", e);
+        if (eagle.plugin && eagle.plugin.path) candidates.push(eagle.plugin.path);
+    } catch (e) {}
+    for (const pluginPath of candidates) {
+        try {
+            const root = path.dirname(pluginPath);
+            if (fs.existsSync(path.join(root, "backend", "localcura.py"))) {
+                return root;
+            }
+        } catch (e) {}
     }
     // Fallback: use current working directory if it looks right
     const cwd = process.cwd();
@@ -133,16 +192,16 @@ const PID_KEY = 'cosmictagger_server_pid';
 
 function storePid(pid) {
     try {
-        if (eagle.storage.setItemSync) {
-            eagle.storage.setItemSync(PID_KEY, String(pid));
+        if (store.setItemSync) {
+            store.setItemSync(PID_KEY, String(pid));
         }
     } catch (e) {}
 }
 
 function getStoredPid() {
     try {
-        if (eagle.storage.getItemSync) {
-            return parseInt(eagle.storage.getItemSync(PID_KEY), 10);
+        if (store.getItemSync) {
+            return parseInt(store.getItemSync(PID_KEY), 10);
         }
     } catch (e) {}
     return null;
@@ -150,8 +209,8 @@ function getStoredPid() {
 
 function clearStoredPid() {
     try {
-        if (eagle.storage.removeItemSync) {
-            eagle.storage.removeItemSync(PID_KEY);
+        if (store.removeItemSync) {
+            store.removeItemSync(PID_KEY);
         }
     } catch (e) {}
 }
@@ -244,7 +303,7 @@ let settings = { ...DEFAULT_SETTINGS };
 
 async function loadSettings() {
     try {
-        const stored = await eagle.storage.getItem(SETTINGS_KEY);
+        const stored = await store.getItem(SETTINGS_KEY);
         if (stored) {
             settings = { ...DEFAULT_SETTINGS, ...JSON.parse(stored) };
             console.log('Settings loaded:', settings);
@@ -256,7 +315,7 @@ async function loadSettings() {
 
 async function saveSettings() {
     try {
-        await eagle.storage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+        await store.setItem(SETTINGS_KEY, JSON.stringify(settings));
     } catch (e) {
         console.warn('Failed to save settings:', e);
     }
@@ -780,7 +839,7 @@ let tagVocab = {};
 
 async function loadTagVocab() {
     try {
-        const stored = await eagle.storage.getItem(VOCAB_KEY);
+        const stored = await store.getItem(VOCAB_KEY);
         if (stored) tagVocab = JSON.parse(stored) || {};
     } catch (e) {
         console.warn('Failed to load tag vocabulary:', e);
@@ -803,7 +862,7 @@ function learnTags(tags) {
             entries.sort((a, b) => b[1] - a[1]);
             tagVocab = Object.fromEntries(entries.slice(0, 500));
         }
-        eagle.storage.setItem(VOCAB_KEY, JSON.stringify(tagVocab)).catch(() => {});
+        store.setItem(VOCAB_KEY, JSON.stringify(tagVocab)).catch(() => {});
     }
 }
 
@@ -1514,7 +1573,7 @@ async function saveBatchState(items, processedIds) {
             timestamp: Date.now(),
             totalItems: items.length
         };
-        await eagle.storage.setItem(PERSISTENCE_KEY, JSON.stringify(state));
+        await store.setItem(PERSISTENCE_KEY, JSON.stringify(state));
     } catch (e) {
         console.warn('Failed to save batch state:', e);
     }
@@ -1522,7 +1581,7 @@ async function saveBatchState(items, processedIds) {
 
 async function loadBatchState() {
     try {
-        const stored = await eagle.storage.getItem(PERSISTENCE_KEY);
+        const stored = await store.getItem(PERSISTENCE_KEY);
         if (stored) {
             const state = JSON.parse(stored);
             // Migrate old count-based state to ID-based
@@ -1540,7 +1599,7 @@ async function loadBatchState() {
 
 async function clearBatchState() {
     try {
-        await eagle.storage.removeItem(PERSISTENCE_KEY);
+        await store.removeItem(PERSISTENCE_KEY);
     } catch (e) {
         console.warn('Failed to clear batch state:', e);
     }
@@ -2011,6 +2070,7 @@ function stopProcessing() {
 // Init
 eagle.onPluginCreate(async (plugin) => {
     try {
+        if (plugin && plugin.path) PLUGIN_PATH = plugin.path;
         log("CosmicTagger Plugin Ready.");
 
         // Initialize auth token

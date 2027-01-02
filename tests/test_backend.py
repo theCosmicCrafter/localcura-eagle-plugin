@@ -698,3 +698,9 @@ class TestTagCleaning:
         out = v.verify(["café counter", "naïve art"])["cleaned"]
         assert "cafe counter" in out
         assert "naive art" in out
+
+
+def test_sanitize_strips_hedging_parentheticals():
+    out = lc.sanitize_tags(["clouds (implied)", "clouds", "rain (partially visible)"])
+    assert out == ["clouds", "rain"]
+    assert lc.sanitize_tags(["(implied)"]) == []

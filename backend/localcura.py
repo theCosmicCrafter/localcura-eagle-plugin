@@ -1594,6 +1594,10 @@ def sanitize_tags(tag_list: list[str]) -> list[str]:
             tag = re.sub(pattern, "", tag, flags=re.IGNORECASE)
         # Catch-all for any remaining "Word: " prefix
         tag = re.sub(CATCH_ALL, "", tag)
+        # VLM hedging qualifiers — "(implied)", "(partially visible)" — are
+        # noise in a keyword vocabulary; strip them so 'clouds (implied)'
+        # dedupes into plain 'clouds'. Before dedupe, so variants collapse.
+        tag = re.sub(r"\s*\([^)]*\)", "", tag)
         tag = tag.strip()
         # Uniform case + ASCII folding across all media paths — the verifier
         # only runs on the image path, so without this document/audio tags
